@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # Electron 大版本升级需要人工验证（UIScene/生命周期/二级页面），
+  # 所以只让 Dependabot 提 PR，不自动合并。
+  - package-ecosystem: npm
+    directory: '/'
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      dev-dependencies:
+        dependency-type: development
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: electron
+        update-types:
+          - version-update:semver-major
+
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: monthly

@@ -1,8 +1,13 @@
 name: Release
 
 # 推送到 main 或打 v* 标签时自动构建：
-#   - main 推送：三平台构建验证（产物存 Actions Artifacts，不发 Release）
-#   - v* 标签：三平台构建 + 发布到 Releases（附更新记录）
+#   - main 推送：先跑测试，再三平台构建验证（产物存 Actions Artifacts，不发 Release）
+#   - v* 标签：测试 + 三平台构建 + 发布到 Releases（附更新记录与 SHA256 校验文件）
+#
+# 签名说明：
+#   macOS 只有在仓库配置了 MAC_CERT_P12 / MAC_CERT_PASSWORD 两个 secret 时才会签名，
+#   否则走未签名（ad-hoc）构建。未签名的 dmg 首次打开需右键「打开」，且不支持自动更新。
+#   Windows 同理：没有代码签名证书，exe 会有 SmartScreen 提示。
 on:
   push:
     branches:
@@ -13,8 +18,35 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # 轻量测试集：无外网、无 GUI、无 Electron，几秒内完成。
+  # 放在构建之前，避免「构建成功但引擎回归了」的版本被直接发出去。
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 语法与风格检查（暂不阻塞构建）
+        continue-on-error: true
+        run: npm run lint
+
+      - name: 核心引擎测试
+        run: npm run test:core
+
   build:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +86,10 @@ jobs:
       - name: 构建安装包
         shell: bash
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # 有证书 secret 时自动签名，没有则显式走未签名，避免 electron-builder 反复探测
+          CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.MAC_CERT_P12 != '' && 'true' || 'false' }}
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             npx electron-builder --win --publish never
@@ -63,6 +98,10 @@ jobs:
           else
             npx electron-builder --linux --publish never
           fi
+
+      - name: 同步扩展版本
+        shell: bash
+        run: node scripts/sync-extension-version.js
 
       - name: 打包浏览器扩展（仅 Linux 任务执行一次）
         if: runner.os == 'Linux'
@@ -105,7 +144,7 @@ jobs:
           path: artifacts/
           merge-multiple: true
 
-      - name: 生成更新记录
+      - name: 生成更新记录与校验和
         shell: bash
         run: |
           PREV=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || echo "")
@@ -115,6 +154,8 @@ jobs:
             git log --pretty='- %s (%h)' > release-notes.md
           fi
           { echo "## 📝 更新内容（${GITHUB_REF_NAME}）"; echo ""; cat release-notes.md; } > release-body.md
+          # 校验和：下载后可对比，避免镜像/代理篡改或被截断的安装包
+          ( cd artifacts && sha256sum * > SHA256SUMS.txt )
           cat release-body.md
           echo "--- 产物清单 ---"
           ls -la artifacts/
