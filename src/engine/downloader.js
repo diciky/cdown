@@ -72,7 +72,10 @@ async function resolveTarget(url, headers = {}) {
     const resp = await httpFetch(current, {
       method: 'GET',
       headers: isHF ? { ...hopHeaders, range: 'bytes=0-0', 'accept-encoding': 'identity' } : hopHeaders,
-      redirect: 'manual'
+      redirect: 'manual',
+      // 探测必须有超时：Chromium 网络栈在刚启动/代理切换后偶尔会让请求一直挂着，
+      // 没有超时的话任务会永远停在「下载中」且没有任何字节，用户只能杀掉应用。
+      signal: AbortSignal.timeout(30000)
     });
     if ([301, 302, 303, 307, 308].includes(resp.status)) {
       const loc = resp.headers.get('location');

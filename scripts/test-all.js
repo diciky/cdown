@@ -20,6 +20,9 @@ const SUITES = [
 const PACKAGED = path.join(__dirname, '..', 'dist', 'mac-arm64', 'CDown.app');
 if (fs.existsSync(PACKAGED)) {
   SUITES.push(['打包应用端到端（HTTP + BT，走随包 aria2c）', 'packaged-e2e.js']);
+  // 代理 / Cookie / 限速 / 定时下载需要真实运行时状态（Chromium 代理、主进程定时器），
+  // 只能针对打包后的应用验证；其中定时用例要等到真实分钟到点，约 2–3 分钟。
+  SUITES.push(['打包应用功能级（代理 / Cookie / 限速 / 定时下载）', 'app-feature-e2e.js']);
 } else {
   console.log(`（跳过打包版验证：未找到 ${PACKAGED}，先执行 npm run dist:mac:unsigned）`);
 }

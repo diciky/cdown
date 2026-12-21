@@ -1,6 +1,6 @@
 {
   "name": "cdown",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "CDown - 极速多线程下载器 (Electron)",
   "main": "src/main/main.js",
   "author": "diciky <diciky.zl@gmail.com>",
@@ -18,6 +18,8 @@
     "bundle:aria2": "node scripts/bundle-aria2.js",
     "test": "node scripts/test-all.js",
     "test:core": "node scripts/test-core.js",
+    "test:toolchain": "node scripts/toolchain-download-test.js",
+    "test:features": "node scripts/app-feature-e2e.js",
     "test:bt": "node scripts/bt-queue-test.js",
     "test:douyin": "node scripts/douyin-test.js",
     "test:douyin:e2e": "node scripts/douyin-e2e-run.js",
