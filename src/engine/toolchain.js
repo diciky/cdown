@@ -39,7 +39,11 @@ function candidates(name) {
 
 function find(name) {
   for (const p of candidates(name)) {
-    try { if (p && fs.existsSync(p)) return p; } catch { /* 忽略 */ }
+    try {
+      // 必须是文件：「bin/aria2」这类目录布局也会出现在候选里，
+      // 只判断 existsSync 会把目录当成可执行文件，状态显示「就绪」但根本跑不起来。
+      if (p && fs.statSync(p).isFile()) return p;
+    } catch { /* 不存在或无权限，继续下一个候选 */ }
   }
   return null;
 }

@@ -145,4 +145,27 @@ function startTracker(onAnnounce, peerIP = '127.0.0.1') {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, peerIP })));
 }
 
-module.exports = { bencode, bdecode, makePayload, makeTorrent, startTracker, freePort };
+// aria2c 定位：环境变量优先，其次走应用自身的探测逻辑（用户数据目录 / 项目 bin / 打包 resources），
+// 最后才退回 homebrew。之前硬编码 /opt/homebrew/bin/aria2c，导致「仓库自带 bin/aria2」的环境
+// 直接 ENOENT —— 看起来像 BT 功能坏了，实际是测试脚本找不到二进制。
+function resolveAria2() {
+  if (process.env.ARIA2) return process.env.ARIA2;
+  try {
+    const p = require('../src/engine/toolchain').find('aria2');
+    if (p) return p;
+  } catch { /* 探测失败走兜底 */ }
+  return '/opt/homebrew/bin/aria2c';
+}
+
+// 与 src/engine/torrent.js 里 aria2Env 保持一致：随包的 aria2c 需要
+// OPENSSL_MODULES 指向同目录的 lib/ossl-modules，否则会因加载 legacy provider
+// 失败直接退出（测试表现为「做种端校验超时、tracker announce 0 次」）。
+function aria2Env(bin) {
+  try {
+    const dir = path.join(path.dirname(bin), 'lib', 'ossl-modules');
+    if (fs.statSync(dir).isDirectory()) return { ...process.env, OPENSSL_MODULES: dir };
+  } catch { /* 系统安装的 aria2 用编译期路径 */ }
+  return process.env;
+}
+
+module.exports = { bencode, bdecode, makePayload, makeTorrent, startTracker, freePort, resolveAria2, aria2Env };

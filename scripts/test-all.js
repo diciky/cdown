@@ -8,6 +8,7 @@ const fs = require('fs');
 const SUITES = [
   ['引擎回归（HTTP Range / 无 Content-Length / HLS 失败处理）', 'mac-regression.js'],
   ['0.5.0 新增能力（AES-128 / Cookie / 限速）', 'engine-050-test.js'],
+  ['0.6.0 新增能力（定时下载 / 重试次数 / Cookie 状态 / 工具链源）', 'engine-060-test.js'],
   ['打开所在文件夹与文件命名', 'reveal-naming-test.js'],
   ['抖音解析与下载（含 Referer 与清晰度档位）', 'douyin-test.js'],
   ['界面渲染冒烟（抖音弹窗 / 标签 / 计算样式）', 'ui-shot-run.js'],

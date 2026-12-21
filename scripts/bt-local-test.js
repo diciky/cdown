@@ -15,9 +15,9 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
-const { makePayload, makeTorrent, startTracker, freePort } = require('./bt-testkit');
+const { makePayload, makeTorrent, startTracker, freePort, resolveAria2, aria2Env } = require('./bt-testkit');
 
-const ARIA2 = process.env.ARIA2 || '/opt/homebrew/bin/aria2c';
+const ARIA2 = resolveAria2();
 const SIZE = 4 * 1024 * 1024;
 const LOG_DIR = process.env.BT_LOG_DIR || '/tmp';
 
@@ -25,7 +25,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function sha256(f) { return crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex'); }
 
 function spawnAria(args) {
-  const p = spawn(ARIA2, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(ARIA2, args, { stdio: ['ignore', 'pipe', 'pipe'], env: aria2Env(ARIA2) });
   p.out = '';
   p.stdout.on('data', d => { p.out += d; });
   p.stderr.on('data', d => { p.out += d; });

@@ -6,7 +6,7 @@
 
 **极速多线程下载器 · Windows / macOS / Linux**
 
-[![Version](https://img.shields.io/badge/version-0.6.0-blue)](https://github.com/diciky/cdown/releases)
+[![Version](https://img.shields.io/badge/version-0.6.1-blue)](https://github.com/diciky/cdown/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#下载安装)
 [![Electron](https://img.shields.io/badge/Electron-33-9feaf9)](https://www.electronjs.org/)

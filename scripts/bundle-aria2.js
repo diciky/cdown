@@ -66,6 +66,28 @@ for (const [name, src] of collected) {
   fs.chmodSync(dst, 0o755);
 }
 
+// ---- 2.5 OpenSSL provider 模块 ----
+// aria2 启动时显式加载 legacy provider，而 provider 不在 libcrypto 里，
+// 是单独的 lib/ossl-modules/*.dylib。不打包的话，用户机器上没有
+// /opt/homebrew/lib/ossl-modules，aria2c 会直接以
+// "OSSL_PROVIDER_load 'legacy' failed" 退出 —— BT 任务秒失败且没有进度。
+const OSSL_DIR = path.join(LIBDIR, 'ossl-modules');
+const osslModules = [];
+const libcrypto = [...collected.values()].find(p => /libcrypto\.\d+\.dylib$/.test(p));
+if (libcrypto) {
+  const srcDir = path.join(path.dirname(libcrypto), 'ossl-modules');
+  try {
+    for (const f of fs.readdirSync(srcDir)) {
+      if (!f.endsWith('.dylib')) continue;
+      fs.mkdirSync(OSSL_DIR, { recursive: true });
+      fs.copyFileSync(path.join(srcDir, f), path.join(OSSL_DIR, f));
+      fs.chmodSync(path.join(OSSL_DIR, f), 0o755);
+      osslModules.push(f);
+    }
+  } catch { /* 非 OpenSSL 3 构建没有该目录 */ }
+}
+console.log(`OpenSSL provider 模块: ${osslModules.length ? osslModules.join(', ') : '（未找到，跳过）'}`);
+
 // ---- 3. 重写 install name ----
 // 可执行文件引用库 → @executable_path/lib/<name>（executable_path = bin/aria2/）
 // 库引用库       → @loader_path/<name>        （loader_path = bin/aria2/lib/）
@@ -95,16 +117,32 @@ for (const [name] of collected) {
 }
 console.log(`库: 共改写 ${totalChanged - changed} 个依赖引用`);
 
+// provider 模块引用的 libcrypto 也在 lib/ 下，改成相对路径后才能跟着包一起走
+for (const f of osslModules) {
+  const full = path.join(OSSL_DIR, f);
+  const args = depsOf(full)
+    .map(d => {
+      const base = path.basename(realPath(d));
+      return collected.has(base) ? `-change "${d}" "@loader_path/../${base}"` : null;
+    })
+    .filter(Boolean);
+  if (args.length) sh(`install_name_tool ${args.join(' ')} "${full}"`);
+  console.log(`  ${f}: 改写 ${args.length} 个依赖引用`);
+}
+
 // ---- 4. 重签 ----
 // 顺序：先签所有库，再签可执行文件（可执行文件依赖的签名必须已就绪）
 for (const [name] of collected) sign(path.join(LIBDIR, name));
+for (const f of osslModules) sign(path.join(OSSL_DIR, f));
 sign(outBin);
 console.log('已完成 ad-hoc 签名');
 
 // ---- 5. 校验 ----
 console.log('\n--- 校验：不应再出现 /opt/homebrew ---');
 let bad = 0;
-for (const f of [outBin, ...[...collected.keys()].map(n => path.join(LIBDIR, n))]) {
+for (const f of [outBin,
+  ...[...collected.keys()].map(n => path.join(LIBDIR, n)),
+  ...osslModules.map(n => path.join(OSSL_DIR, n))]) {
   const left = sh(`otool -L "${f}"`).split('\n').slice(1).map(l => l.trim().split(' (')[0])
     .filter(p => (p.startsWith('/opt/homebrew') || p.startsWith('/usr/local')));
   if (left.length) { console.log(`  ✗ ${path.basename(f)} 仍引用: ${left.join(', ')}`); bad += left.length; }

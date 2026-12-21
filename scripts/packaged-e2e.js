@@ -14,11 +14,14 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
-const { makePayload, makeTorrent, startTracker, freePort } = require('./bt-testkit');
+const { makePayload, makeTorrent, startTracker, freePort, resolveAria2, aria2Env } = require('./bt-testkit');
 
-const APP = process.argv[2] || '/Volumes/000/agent/cdwon/dist/mac-arm64/CDown.app';
+// 默认取本仓库构建出来的产物。之前这里是别人机器上的绝对路径（/Volumes/000/agent/…），
+// 换个工作区就必然「找不到可执行文件」，让整套全量测试看起来是坏的。
+const DEFAULT_APP = path.join(__dirname, '..', 'dist', process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'CDown.app');
+const APP = process.argv[2] || DEFAULT_APP;
 const BIN = path.join(APP, 'Contents', 'MacOS', 'CDown');
-const ARIA2 = process.env.ARIA2 || '/opt/homebrew/bin/aria2c';
+const ARIA2 = resolveAria2();
 const API_PORT = Number(process.env.API_PORT || 8791);
 const SIZE = 3 * 1024 * 1024;
 
@@ -86,7 +89,7 @@ function postJson(port, urlPath, body) {
     '--enable-dht=false', '--bt-enable-lpd=false', `--listen-port=${seedPort}`,
     '--check-integrity=true', '--bt-hash-check-seed=true', '--seed-time=600',
     '--bt-tracker=' + announce, '--console-log-level=notice', '--summary-interval=0'],
-    { stdio: ['ignore', 'pipe', 'pipe'] });
+    { stdio: ['ignore', 'pipe', 'pipe'], env: aria2Env(ARIA2) });
   let seedOut = '';
   seeder.stdout.on('data', d => { seedOut += d; });
   seeder.stderr.on('data', d => { seedOut += d; });

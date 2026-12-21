@@ -57,6 +57,19 @@ function missingHint() {
     : '未找到 aria2c，BitTorrent 下载需要它。macOS 可执行 brew install aria2，或把 aria2c 放到项目 bin/aria2/ 目录';
 }
 
+// 随包的 aria2c 基于 OpenSSL 3：只拷 libcrypto 不够，provider 是独立模块，
+// 找不到模块目录时会直接以 "OSSL_PROVIDER_load 'legacy' failed" 退出 ——
+// 表现为 BT 任务一添加就失败，日志里也没有任何下载进度。
+// 模块被打包在可执行文件旁边的 lib/ossl-modules/，用 OPENSSL_MODULES 指过去即可；
+// 系统安装的 aria2（brew/apt）没有这个目录，保持原环境不动。
+function aria2Env(bin) {
+  try {
+    const dir = path.join(path.dirname(bin), 'lib', 'ossl-modules');
+    if (fs.statSync(dir).isDirectory()) return { ...process.env, OPENSSL_MODULES: dir };
+  } catch { /* 系统安装的 aria2 使用自身编译期路径 */ }
+  return process.env;
+}
+
 // ---------- 解析 ----------
 // aria2 的容量单位是二进制后缀：0B / 512KiB / 4.0MiB / 1.2GiB
 const UNIT = { B: 1, KIB: 1024, MIB: 1024 ** 2, GIB: 1024 ** 3, TIB: 1024 ** 4, KB: 1000, MB: 1e6, GB: 1e9 };
@@ -227,7 +240,8 @@ class TorrentDownloader extends EventEmitter {
       windowsHide: true,
       // POSIX 下独立进程组，暂停时可以连同子进程一起收掉
       detached: !IS_WIN,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: aria2Env(bin)
     });
     this.proc.stdout.on('data', d => this._onData(d));
     this.proc.stderr.on('data', d => this._onData(d));

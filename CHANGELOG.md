@@ -2,6 +2,22 @@
 
 所有显著变更记录于此文件。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [0.6.1] - 2026-12-22
+
+### 修复
+- **随包 aria2c 在 macOS 上无法启动**：只打包了 libcrypto/libssl，漏掉 OpenSSL provider 模块，
+  aria2c 启动即以 `OSSL_PROVIDER_load 'legacy' failed` 退出，表现为「BT 任务一添加就失败且没有任何进度」。
+  打包脚本现在一并收集 `lib/ossl-modules`、改写为相对引用并重签，启动时用 `OPENSSL_MODULES` 指回包内目录
+- **工具链探测把目录当成可执行文件**：`bin/aria2` 这种目录布局会命中候选列表，
+  设置页显示「aria2c 就绪」但实际跑不起来；现在要求候选必须是文件
+- **BT 测试脚本硬编码 `/opt/homebrew/bin/aria2c`**：没装 homebrew aria2 的环境必然 ENOENT，
+  看起来像 BT 功能坏了；改为「环境变量 → 应用自身探测（含随包 bin/aria2）→ homebrew」
+- **打包端到端测试的应用路径**是另一台机器上的绝对路径，换工作区就报「找不到可执行文件」；改为仓库内 `dist/`
+
+### 工程
+- `npm test` 纳入 0.6.0 套件（定时下载 / 重试次数 / Cookie 状态 / 工具链源）
+- aria2 相关脚本统一通过 `bt-testkit` 解析可执行文件路径与启动环境，避免各脚本各自硬编码
+
 ## [0.6.0] - 2026-12-22
 
 ### 新增

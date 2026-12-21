@@ -10,9 +10,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { makePayload, makeTorrent, startTracker } = require('./bt-testkit');
+const { makePayload, makeTorrent, startTracker, resolveAria2, aria2Env } = require('./bt-testkit');
 
-const ARIA2 = process.env.ARIA2 || '/opt/homebrew/bin/aria2c';
+const ARIA2 = resolveAria2();
 const SIZE = 2 * 1024 * 1024;
 
 function localAddrs() {
@@ -50,7 +50,7 @@ async function runCase(label, advertiseIP) {
     '--listen-port=55555', '--seed-time=600',
     '--check-integrity=true',
     '--console-log-level=info', '--summary-interval=0', '--log-level=info'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], env: aria2Env(ARIA2) });
   let seedOut = '';
   seeder.stdout.on('data', d => { seedOut += d; });
   seeder.stderr.on('data', d => { seedOut += d; });
@@ -71,7 +71,7 @@ async function runCase(label, advertiseIP) {
     '-d', leechDir, torrentPath, ...common,
     '--listen-port=55556',
     '--summary-interval=1', '--console-log-level=info', '--log-level=info'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], env: aria2Env(ARIA2) });
   let leechOut = '';
   leecher.stdout.on('data', d => { leechOut += d; });
   leecher.stderr.on('data', d => { leechOut += d; });

@@ -11,9 +11,9 @@ const http = require('http');
 const crypto = require('crypto');
 const assert = require('assert');
 const { spawn, execSync } = require('child_process');
-const { makePayload, makeTorrent, startTracker, freePort } = require('./bt-testkit');
+const { makePayload, makeTorrent, startTracker, freePort, resolveAria2, aria2Env } = require('./bt-testkit');
 
-const ARIA2 = process.env.ARIA2 || '/opt/homebrew/bin/aria2c';
+const ARIA2 = resolveAria2();
 const SIZE = 3 * 1024 * 1024;
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -68,7 +68,7 @@ async function t(name, fn) {
     '--check-integrity=true', '--bt-hash-check-seed=true',
     '--seed-time=600', '--bt-tracker=' + announce,
     '--console-log-level=notice', '--summary-interval=0'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], env: aria2Env(ARIA2) });
   let seedOut = '';
   seeder.stdout.on('data', d => { seedOut += d; });
   seeder.stderr.on('data', d => { seedOut += d; });
