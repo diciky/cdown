@@ -18,12 +18,48 @@ function isDirectFile(url) { return ALL_EXT_RE.test(url.split('#')[0]); }
 function isVideoSite(url) { const u = url.toLowerCase(); return VIDEO_SITES.some(s => u.includes(s)); }
 
 function extOf(url) { return (url.match(ALL_EXT_RE) || [])[1] || null; }
+
 function typeOfExt(ext) {
   if (!ext) return '文件';
   const e = ext.toLowerCase();
   if (MEDIA_EXTS.includes(e)) return '媒体';
   return '文件';
 }
+
+// 列表里展示的文件名。
+// index.m3u8 / playlist.m3u8 这种名字完全没有辨识度 —— 一个页面里出现多个分集时，
+// 每行都叫「index.m3u8」等于没写。这类名字补一级父目录（…/5180/index.m3u8）。
+const GENERIC_STEM_RE = /^(?:index|playlist|master|main|prog_index|manifest)\.(?:m3u8|mpd)$/i;
+function fileLabel(url) {
+  // 只取 pathname 的层级，别把协议和主机当成「父目录」
+  // （否则 https://x.com/index.m3u8 会被拼成 x.com/index.m3u8）
+  let pathname;
+  try {
+    pathname = new URL(url).pathname;
+  } catch {
+    pathname = String(url || '').split('#')[0].split('?')[0];
+  }
+  const parts = pathname.split('/').filter(Boolean);
+  const last = decodeURIComponent(parts.pop() || String(url || ''));
+  if (GENERIC_STEM_RE.test(last) && parts.length) {
+    return decodeURIComponent(parts.pop()) + '/' + last;
+  }
+  return last;
+}
+
+// ---------- 「页面被锁住」的识别 ----------
+// 短剧站常见的分集权限：前几集免费，往后要登录 / 金币解锁 / 会员。
+// 这种页面和「页面里确实没有媒体」表现完全不同 —— 播放器还在，但站点根本不下发
+// 播放地址（实测 mangguomogaiduanju.com 第 4 集起 data-m3u8 直接是空值，
+// 服务端对 /v/<id>/index.m3u8 回 403「没有观看权限」）。
+// 不区分这两种情况的话，用户只会看到「未发现可下载内容」，以为是软件没抓到。
+const LOCK_HINTS = /(没有观看权限|金币解锁|VIP\s*也需要付费|付费解锁|购买后观看|开通会员|请先登录|登录后观看|余额不足)/;
+
+function looksLocked(html) {
+  return LOCK_HINTS.test(String(html || ''));
+}
+
+const LOCKED_MSG = '这一集需要登录 / 金币解锁 / 会员才能看 —— 站点没有下发播放地址，CDown 无法绕过站点的权限校验';
 
 // ---------- 抓取页面（带超时 + GBK/UTF-8 自适应） ----------
 async function fetchPage(url, timeoutMs = 20000) {
@@ -82,9 +118,17 @@ function extractFromHtml(pageUrl, html) {
     const u = m[0].replace(/[),;'"]+$/, '');
     if (ALL_EXT_RE.test(u) && !results.has(u)) results.set(u, { url: u, how: '链接' });
   }
-  // 4) 相对路径资源属性
-  const relRe = /(?:src|href|data-src|data-url|data-video|data-mp4)=["']([^"']+\.(?:m3u8|mpd|mp4|mkv|webm|flv|mov|avi|mp3|m4a|aac|ogg|wav|zip|rar|7z|pdf|apk|exe|msi|torrent|epub|srt))(\?[^"']*)?["']/gi;
-  while ((m = relRe.exec(html))) add(m[1] + (m[2] || ''), '资源');
+  // 4) 任意「引号包裹、以已知扩展名收尾」的值 —— 兜住所有自定义属性名、JSON 字段与 JS 字符串。
+  //
+  // 旧实现枚举了 src/href/data-src/data-url/data-video/data-mp4 六个属性名，等于要求
+  // 网站作者把属性命名成我们猜中的样子。实测 mangguomogaiduanju.com 写的是
+  // `data-m3u8="/v/5180/index.m3u8"` —— 属性名不在名单里、值是相对路径（第 3 条只扫
+  // 绝对 URL），于是整页被判成「没有可下载内容」，而播放器明明就靠这个属性取流。
+  // 改成只看「值长什么样」，不再关心属性叫什么。
+  const quotedRe = new RegExp(
+    `["']([^"'\\s<>]{1,2048}?\\.(?:${ALL_EXTS.join('|')})(?:\\?[^"'\\s<>]*)?)["']`, 'gi'
+  );
+  while ((m = quotedRe.exec(html))) add(m[1], '页面数据');
   return [...results.values()];
 }
 
@@ -112,7 +156,7 @@ async function sniff(url) {
   // 通道 1：输入本身是直链文件
   if (isDirectFile(url)) {
     const ext = (extOf(url) || 'file').toUpperCase();
-    const name = decodeURIComponent(url.split('#')[0].split('?')[0].split('/').pop() || url);
+    const name = fileLabel(url);
     out.kind = 'direct';
     out.items.push({ url, ext, label: name, size: null, type: '直链文件' });
     return out;
@@ -131,8 +175,14 @@ async function sniff(url) {
     const found = extractFromHtml(finalUrl, html);
     out.items = found.map(f => {
       const ext = extOf(f.url);
-      return { url: f.url, ext: (ext || 'file').toUpperCase(), label: decodeURIComponent(f.url.split('?')[0].split('/').pop() || f.url), size: null, type: typeOfExt(ext), how: f.how };
+      return { url: f.url, ext: (ext || 'file').toUpperCase(), label: fileLabel(f.url), size: null, type: typeOfExt(ext), how: f.how };
     }).slice(0, 60);
+    // 页面没有直链时，先看是不是权限锁住了 —— 被锁的页面 yt-dlp 也变不出流来，
+    // 与其让用户干等十几秒再收到一句「未发现内容」，不如直接说清楚原因。
+    if (out.items.length === 0 && looksLocked(html)) {
+      out.error = LOCKED_MSG;
+      return out;
+    }
     // 兜底：页面没有直链时尝试 yt-dlp 通用解析（覆盖内嵌播放器/通用视频站）
     if (out.items.length === 0) {
       try { return { ...out, ...(await sniffViaYtdlp(url)) }; }
@@ -145,4 +195,4 @@ async function sniff(url) {
   }
 }
 
-module.exports = { sniff, isDirectFile, isVideoSite, fetchPage, extractFromHtml };
+module.exports = { sniff, isDirectFile, isVideoSite, fetchPage, extractFromHtml, fileLabel, looksLocked, LOCKED_MSG };

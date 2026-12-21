@@ -1,5 +1,5 @@
 // CDown - Electron 主进程
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, nativeImage, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -24,6 +24,8 @@ const { Queue } = require('../engine/queue');
 const config = require('../engine/config');
 const sniffer = require('../engine/sniffer');
 const douyin = require('../engine/douyin');
+const m3u8 = require('../engine/m3u8');
+const { UA } = require('../engine/downloader');
 const { resolveRevealTarget } = require('./reveal');
 
 let win = null;
@@ -38,6 +40,16 @@ const queue = new Queue();
 // 解析逻辑在 engine/douyin.js（可被端到端探针复用），这里只做队列的接口适配；
 // 队列本身不依赖 Electron，因此 queue.js 依然能在 CLI 与单测环境里被 require。
 queue.setDouyinResolver((url, opts = {}) => douyin.resolve(url, opts.quality));
+
+// ---------- HLS 取数走 Chromium 网络栈 ----------
+// 部分站点（典型是 Cloudflare 前置）按 TLS 指纹拦截非浏览器客户端：
+// Node 原生 fetch 连 TLS 握手都过不去，直接 ECONNRESET，而 undici 会把这个原因
+// 包成一句毫无信息量的 "fetch failed"。换成 session.fetch 走 Chromium 的 TLS 栈
+// 与 HTTP/2 后，这类站点就能正常返回（实测 media.huangguotv.com）。
+//
+// 注入点在 engine/m3u8.js —— 引擎本身仍不依赖 Electron，
+// CLI 与单测没有注入时自动退回 Node 原生 fetch。
+m3u8.setFetcher((url, init) => session.defaultSession.fetch(url, init));
 
 // 统一的安全发送：窗口可能已被关闭（macOS 关窗后应用仍在运行）
 function send(channel, payload) {
@@ -123,6 +135,30 @@ ipcMain.handle('tasks:pauseAll', async () => { await queue.pauseAll(); push(); }
 ipcMain.handle('tasks:clearCompleted', async () => { await queue.clearCompleted(); push(); });
 ipcMain.handle('tasks:restart', async (_e, id) => { await queue.restart(id); push(); });
 ipcMain.handle('sniff:url', async (_e, url) => sniffer.sniff(url));
+
+// ---------- 链接类型预检 ----------
+// 用户经常把「视频详情页 / 文章页」当下载地址粘进来，那种地址确实返回 200，
+// 于是会被当成普通文件存成一个 .bin —— 任务显示成功，产物却是废文件。
+// 这里在入队前先问一句"你到底返回什么"，比下完再发现划算得多。
+// 走 Chromium 网络栈：既绕开按 TLS 指纹拦截的站点，也和真正下载时的行为一致。
+ipcMain.handle('probe:url', async (_e, url) => {
+  const u = String(url || '').trim();
+  if (!/^https?:\/\//i.test(u)) return { ok: false, error: '仅支持 http/https 链接' };
+  try {
+    const resp = await session.defaultSession.fetch(u, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { 'user-agent': UA, accept: '*/*', 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' }
+    });
+    const contentType = resp.headers.get('content-type') || '';
+    const len = Number(resp.headers.get('content-length'));
+    // 只要响应头，正文立刻丢弃 —— 否则这里会把整个文件白白拉一遍
+    await resp.body?.cancel().catch(() => {});
+    return { ok: true, status: resp.status, contentType, size: len > 0 ? len : -1, finalUrl: resp.url };
+  } catch (e) {
+    return { ok: false, error: String((e && (e.message || e)) || '探测失败') };
+  }
+});
 ipcMain.handle('tasks:exportLinks', async () => {
   const opts = {
     title: '导出任务链接',

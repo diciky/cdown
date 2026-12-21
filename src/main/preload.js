@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('tdm', {
   clearCompleted: () => ipcRenderer.invoke('tasks:clearCompleted'),
   restart: id => ipcRenderer.invoke('tasks:restart', id),
   sniffUrl: url => ipcRenderer.invoke('sniff:url', url),
+  probeUrl: url => ipcRenderer.invoke('probe:url', url),
   douyinExtract: url => ipcRenderer.invoke('douyin:extract', url),
   exportLinks: () => ipcRenderer.invoke('tasks:exportLinks'),
   getConfig: () => ipcRenderer.invoke('config:get'),

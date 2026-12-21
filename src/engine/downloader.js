@@ -17,6 +17,37 @@ function fmtBytes(n) {
   return `${v.toFixed(i === 0 ? 0 : 1)} ${u[i]}`;
 }
 
+// ---------- 网页误当文件下载的拦截 ----------
+// 用户经常直接把「视频详情页 / 文章页」的地址粘进来。这种地址确实返回 200 和一段内容，
+// 于是旧逻辑会老老实实把那个 HTML 文档下成一个 .bin —— 任务显示"已完成"，产物却是废文件。
+// 这里在探测阶段就把它识别出来，并明确告诉用户该去用「嗅探」。
+const HTML_CTYPE_RE = /text\/html|application\/xhtml/i;
+const HTML_DOC_PATH_RE = /\.(?:html?|xhtml|shtml|mht|mhtml)$/i;
+
+// 地址本身就以 .html 结尾时，视为「用户就是想存这个网页」，予以放行。
+function isHtmlDocumentUrl(url) {
+  try {
+    return HTML_DOC_PATH_RE.test(new URL(url).pathname);
+  } catch {
+    return HTML_DOC_PATH_RE.test(String(url || '').split(/[?#]/)[0]);
+  }
+}
+
+function isHtmlResponse(contentType, url) {
+  return HTML_CTYPE_RE.test(String(contentType || '')) && !isHtmlDocumentUrl(url);
+}
+
+function htmlPageError(contentType) {
+  const e = new Error(
+    '这个地址返回的是网页（' + (String(contentType).split(';')[0] || 'text/html') + '），不是媒体文件。' +
+    '请点顶部「嗅探」按钮，从页面里找出真正的视频/音频地址再下载。'
+  );
+  // EPAGEHTML 用来和网络抖动区分：这类错误重试没有意义（见 start() 的探测循环），
+  // CLI 与测试也可以据此判断而不是去匹配中文文案。
+  e.code = 'EPAGEHTML';
+  return e;
+}
+
 // ---------- 探测 ----------
 // HuggingFace 特化：resolve 链接 302 到 CDN，携带 X-Linked-Size / X-Linked-ETag。
 // 先手动跟随重定向拿到最终 CDN URL，之后所有分段直接命中 CDN，绕过逐段重新签名。
@@ -36,6 +67,15 @@ async function resolveTarget(url, headers = {}) {
       if (!loc) throw new Error(`重定向缺少 Location (${resp.status})`);
       current = new URL(loc, current).href;
       continue;
+    }
+    // 重定向跟完之后才知道最终落点，此时再判断内容类型最准。
+    // 网页不支持 Range，通常走 200；少数站点会用 206 + text/html 回一段错误页，一并拦掉。
+    if (resp.status === 200 || resp.status === 206) {
+      const ctype = resp.headers.get('content-type') || '';
+      if (isHtmlResponse(ctype, current)) {
+        await resp.body?.cancel().catch(() => {});
+        throw htmlPageError(ctype);
+      }
     }
     if (isHF && resp.status === 200) {
       // HF 返回了最终 CDN 的 200：从 X-Linked-* 拿真实大小
@@ -210,6 +250,8 @@ class HttpDownloader extends EventEmitter {
         for (let i = 1; ; i++) {
           try { probe = await resolveTarget(this.finalUrl || this.url, this.headers); break; }
           catch (e) {
+            // 对方返回的是网页，不是网络抖动 —— 重试只会把同一个 HTML 再要三遍
+            if (e.code === 'EPAGEHTML') throw e;
             if (i >= 4 || this._stopped) throw new Error(`探测失败: ${e.message}`);
             this._log(`⚠ 探测失败（${e.message}），${i}s 后第 ${i}/3 次重试`);
             await new Promise(r => setTimeout(r, i * 1000));
@@ -407,4 +449,4 @@ class HttpDownloader extends EventEmitter {
   }
 }
 
-module.exports = { HttpDownloader, resolveTarget, fmtBytes, UA };
+module.exports = { HttpDownloader, resolveTarget, fmtBytes, UA, isHtmlResponse, isHtmlDocumentUrl, htmlPageError };

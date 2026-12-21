@@ -182,6 +182,34 @@ listEl.addEventListener('click', async e => {
   }
 });
 
+// ---------- 「这是网页，不是文件」的拦截 ----------
+// 与 engine/downloader.js 里的拦截同源，区别只是把判断提前到入队之前：
+// 等下完再报错当然也能提示，但用户已经白等一轮、任务列表里还多一条失败记录。
+const FILE_URL_RE = /\.(m3u8|mpd|mp4|m4s|ts|flv|webm|mkv|mov|avi|mp3|m4a|aac|flac|ogg|wav|opus|zip|rar|7z|gz|tar|pdf|exe|msi|dmg|apk|iso|torrent|epub|srt|csv|xlsx|docx|pptx|html?|xhtml)(?:[?#]|$)/i;
+
+// 地址自带文件扩展名时不做预检：既省一次往返，也避免把
+// `.../download?id=123` 这类本来就没扩展名的合法下载地址误伤（它仍会走到预检，见下）。
+function looksLikeFileUrl(u) { return FILE_URL_RE.test(String(u).split('#')[0]); }
+
+// 用户粘的本就是网页，直接拿这个地址去嗅探最省事：预填 + 立刻跑一次
+function sniffInstead(url) {
+  $('#sniff-url').value = url;
+  sniffModal.classList.remove('hidden');
+  doSniff();
+}
+
+// 返回 true 表示"已判定为网页并已转去嗅探"，调用方应就此打住
+async function guardWebPage(url) {
+  if (!/^https?:\/\//i.test(url) || looksLikeFileUrl(url)) return false;
+  if (typeof window.tdm.probeUrl !== 'function') return false; // 旧 preload 没有这个能力，交给下载器自己判断
+  const r = await window.tdm.probeUrl(url).catch(() => null);
+  if (!r || !r.ok) return false; // 探不出来就别拦，交给下载器按真实响应判断
+  if (!/text\/html|application\/xhtml/i.test(r.contentType || '')) return false;
+  sniffInstead(url);
+  toast('这是网页地址，已自动嗅探页面里的媒体文件');
+  return true;
+}
+
 async function addTask(url, threads, opts = {}) {
   const input = $('#url-input');
   const finalUrl = (url || input.value).trim();
@@ -190,12 +218,15 @@ async function addTask(url, threads, opts = {}) {
   // 否则只能盲选一档，用户既看不到有哪些档、也不知道自己在下哪一档。
   if (!opts.quality && isDouyinUrl(finalUrl)) return openDouyinModal(finalUrl, threads);
   const finalThreads = Math.min(64, Math.max(1, Number(threads ?? $('#threads-input').value) || 32));
+  // 抖音直链是解析器刚换出来的，带一次性参数，不要再探一次
+  if (!opts.skipGuard && !opts.quality && await guardWebPage(finalUrl)) return;
   try {
     await window.tdm.addTask(finalUrl, { threads: finalThreads, quality: opts.quality });
     input.value = '';
     toast('任务已添加');
   } catch (e) {
-    toast(`添加失败：${e.message?.replace?.('Error invoking remote method \'tasks:add\': Error: ', '') || e}`, true);
+    const msg = e.message?.replace?.('Error invoking remote method \'tasks:add\': Error: ', '') || e;
+    toast(`添加失败：${msg}`, true);
   }
 }
 $('#btn-add').addEventListener('click', () => addTask());

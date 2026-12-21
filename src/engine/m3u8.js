@@ -16,6 +16,49 @@ function findFfmpeg(cfg) {
   return 'ffmpeg'; // 依赖 PATH
 }
 
+// ---------- HTTP 取数：可注入 ----------
+// 有些站点（典型是 Cloudflare 前置）按 TLS 指纹拦截非浏览器客户端：
+// Node 原生 fetch 连握手都过不去，直接 ECONNRESET（报错只剩一句 "fetch failed"），
+// 而 Chromium 网络栈能正常拿到。实测 media.huangguotv.com 就是这种。
+//
+// 所以这里留一个注入点：主进程注入基于 Electron session.fetch 的实现（Chromium 栈），
+// 未注入时（CLI / 单测 / 无 Electron 环境）退回 Node 原生 fetch。
+// 这样 m3u8.js 本身仍然不依赖 Electron。
+let fetchImpl = null;
+function setFetcher(fn) { fetchImpl = typeof fn === 'function' ? fn : null; }
+function httpFetch(url, init) { return (fetchImpl || fetch)(url, init); }
+
+// undici 把底层错误都包成一句 "fetch failed"，把真正的原因（cause）丢了，
+// 用户只看到「下载失败」根本无从判断。这里把 cause 里的错误码提出来。
+function describeFetchError(e) {
+  const cause = e && e.cause;
+  const code = (cause && (cause.code || cause.errno)) || '';
+  const msg = (cause && cause.message) || (e && e.message) || '未知错误';
+  if (/ECONNRESET|EPIPE|ECONNREFUSED/.test(code) || /socket hang up|ECONNRESET/i.test(msg)) {
+    return `${code || msg}（对端主动断开连接，该站点可能按 TLS 指纹拦截了非浏览器客户端）`;
+  }
+  if (/CERT|SSL|TLS/i.test(code) || /certificate|SSL|TLS/i.test(msg)) {
+    return `${code || msg}（TLS 握手失败）`;
+  }
+  return code ? `${code}: ${msg}` : msg;
+}
+
+// 4xx 时把站点写在响应体里的原因带出来。
+// 短剧站对未解锁的分集回 403 + 一句「没有观看权限」，对过期 token 回 403 + 「凭证无效」——
+// 这两种情况和网络故障完全不是一回事，混成一句 "HTTP 403" 只会让用户白折腾。
+function describeHttpFailure(status, body) {
+  const raw = String(body || '');
+  // 只取短小的可读文本，避免把二进制或整页 HTML 塞进错误里
+  const brief = /^[\s\S]{0,120}$/.test(raw) && !/<\/?[a-z][\s\S]*>/i.test(raw)
+    ? raw.replace(/\s+/g, ' ').trim()
+    : '';
+  let hint = '';
+  if (status === 401 || status === 403) hint = '（站点拒绝了访问：该内容可能需要登录 / 付费解锁，或链接已过期）';
+  else if (status === 404 || status === 410) hint = '（播放地址已失效，请用「嗅探」重新抓取）';
+  else if (status >= 500) hint = '（站点服务器异常，可稍后重试）';
+  return `HTTP ${status}${brief ? ' ' + brief : ''}${hint}`;
+}
+
 function parseM3u8(text, baseUrl) {
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   if (lines.some(l => l.startsWith('#EXT-X-STREAM-INF'))) {
@@ -103,9 +146,26 @@ class HlsDownloader extends EventEmitter {
       if (this.segments.length === 0) {
         let playlistUrl = this.url;
         for (let hop = 0; hop < 3; hop++) {
-          const resp = await fetch(playlistUrl, { headers: this.headers });
-          if (!resp.ok) throw new Error(`m3u8 请求失败: HTTP ${resp.status}`);
+          let resp;
+          try {
+            resp = await httpFetch(playlistUrl, { headers: this.headers });
+          } catch (e) {
+            throw new Error(`m3u8 请求失败: ${describeFetchError(e)}`);
+          }
+          if (!resp.ok) {
+            // 短剧/影视站把「没有观看权限」「凭证无效」直接写在 403 的响应体里。
+            // 只报 "HTTP 403" 用户会以为是网络问题，其实是被权限挡了 —— 把原文带出来。
+            const detail = await resp.text().catch(() => '');
+            throw new Error(`m3u8 请求失败: ${describeHttpFailure(resp.status, detail)}`);
+          }
           const text = await resp.text();
+          // 防盗链站点在 token 过期或缺少 Referer 时会回一个网页而不是 4xx。
+          // 那样直接当播放列表解析只会得到"未解析到任何分片"，对用户毫无指引。
+          // 正常播放列表的首行一定是 #EXTM3U，所以用它排除「内容类型标错」的误判。
+          const ctype = resp.headers.get('content-type') || '';
+          if (/text\/html|application\/xhtml/i.test(ctype) && !text.trimStart().startsWith('#EXTM3U')) {
+            throw new Error('这个地址返回的是网页而不是 m3u8 播放列表（链接可能已过期、或需要 Referer）。请用「嗅探」重新抓取页面里的播放地址。');
+          }
           const parsed = parseM3u8(text, playlistUrl);
           if (parsed.isMaster) { playlistUrl = parsed.playlistUrl; continue; }
           if (parsed.encrypted && parsed.encrypted.includes('METHOD=AES-128')) {
@@ -165,7 +225,12 @@ class HlsDownloader extends EventEmitter {
     this._active = (this._active || 0) + 1;
     const url = this.segments[idx];
     try {
-      const resp = await fetch(url, { headers: this.headers });
+      let resp;
+      try {
+        resp = await httpFetch(url, { headers: this.headers });
+      } catch (e) {
+        throw new Error(describeFetchError(e));
+      }
       if (!resp.ok) throw new Error(`分片请求失败 HTTP ${resp.status}`);
       const buf = Buffer.from(await resp.arrayBuffer());
       const name = String(idx).padStart(6, '0') + '.seg';
@@ -245,4 +310,4 @@ class HlsDownloader extends EventEmitter {
   }
 }
 
-module.exports = { HlsDownloader, parseM3u8, findFfmpeg };
+module.exports = { HlsDownloader, parseM3u8, findFfmpeg, setFetcher, describeFetchError, describeHttpFailure };
