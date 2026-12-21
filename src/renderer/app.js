@@ -90,6 +90,7 @@ function render() {
         <span class="grow"></span>
         <div class="ops">
           ${ops}
+          ${t.status === 'pending' ? `<button class="ghost small" data-op="priority" title="${t.priority ? '取消置顶' : '置顶，优先开始'}">${t.priority ? '📌' : '⬆'}</button>` : ''}
           ${canRestart ? `<button class="ghost small" data-op="restart" title="重新下载（清除进度从头开始）">↻</button>` : ''}
           <button class="ghost small" data-op="toggle" title="详情 / 日志">📋</button>
           <button class="ghost small" data-op="remove" title="删除任务">🗑</button>
@@ -154,8 +155,14 @@ listEl.addEventListener('click', async e => {
     await window.tdm.restart(id);
     toast('已重新开始下载');
   }
-  else if (op === 'copy-url') {
+  else if (op === 'priority') {
     const t = tasks.find(x => x.id === id);
+    if (t) {
+      await window.tdm.setPriority(id, t.priority ? 0 : 1);
+      toast(t.priority ? '已取消置顶' : '已置顶，将优先开始');
+    }
+  }
+  else if (op === 'copy-url') {    const t = tasks.find(x => x.id === id);
     if (t) { await window.tdm.copyText(t.url); toast('链接已复制'); }
   }
   else if (op === 'open') {
@@ -270,9 +277,14 @@ $('#btn-settings').addEventListener('click', async () => {
   $('#cfg-dir').value = cfg.downloadDir;
   $('#cfg-threads').value = cfg.maxThreads;
   $('#cfg-concurrent').value = cfg.maxConcurrent;
+  $('#cfg-speed').value = cfg.speedLimitKBps || 0;
+  $('#cfg-proxy').value = cfg.proxy || '';
+  $('#cfg-cookies').value = cfg.cookiesPath || '';
+  $('#cfg-shutdown').checked = !!cfg.shutdownWhenDone;
   $('#cfg-clipboard').checked = cfg.clipboardMonitor !== false;
   $('#cfg-bt-seed').value = cfg.btSeedTime ?? 0;
   $('#cfg-bt-trackers').value = cfg.btTrackers || '';
+  refreshToolchain();
   modal.classList.remove('hidden');
 });
 $('#btn-settings-cancel').addEventListener('click', () => modal.classList.add('hidden'));
@@ -285,12 +297,85 @@ $('#btn-settings-save').addEventListener('click', async () => {
     downloadDir: $('#cfg-dir').value,
     maxThreads: Math.min(64, Math.max(1, Number($('#cfg-threads').value) || 32)),
     maxConcurrent: Math.min(10, Math.max(1, Number($('#cfg-concurrent').value) || 3)),
+    speedLimitKBps: Math.max(0, Number($('#cfg-speed').value) || 0),
+    proxy: $('#cfg-proxy').value.trim(),
+    cookiesPath: $('#cfg-cookies').value.trim(),
+    shutdownWhenDone: $('#cfg-shutdown').checked,
     clipboardMonitor: $('#cfg-clipboard').checked,
     btSeedTime: Math.max(0, Number($('#cfg-bt-seed').value) || 0),
     btTrackers: $('#cfg-bt-trackers').value.trim()
   });
   modal.classList.add('hidden');
   toast('设置已保存');
+});
+
+// ---------- Cookie 文件 ----------
+$('#btn-choose-cookies').addEventListener('click', async () => {
+  const p = await window.tdm.chooseCookieFile();
+  if (p) $('#cfg-cookies').value = p;
+});
+$('#btn-clear-cookies').addEventListener('click', () => { $('#cfg-cookies').value = ''; });
+
+// ---------- 工具链 ----------
+async function refreshToolchain() {
+  const el = $('#tc-status');
+  try {
+    const s = await window.tdm.toolchainStatus();
+    const line = (label, v) => `${label}: ${v.ok ? '✅ 就绪' : '❌ 未找到'}`;
+    el.textContent = [
+      line('yt-dlp（视频站点/加密流）', s.ytdlp),
+      line('ffmpeg（HLS 合并）', s.ffmpeg),
+      line('aria2c（BT）', s.aria2)
+    ].join('　｜　');
+    $('#btn-dl-ytdlp').style.display = s.ytdlp.ok ? 'none' : '';
+  } catch {
+    el.textContent = '工具链检测失败';
+  }
+}
+$('#btn-dl-ytdlp').addEventListener('click', async () => {
+  const btn = $('#btn-dl-ytdlp');
+  const tip = $('#tc-progress');
+  btn.disabled = true;
+  tip.textContent = '准备下载…';
+  const r = await window.tdm.downloadYtdlp();
+  btn.disabled = false;
+  tip.textContent = '';
+  if (r.ok) {
+    toast('yt-dlp 已就绪');
+    refreshToolchain();
+  } else {
+    toast('下载失败：' + r.error, true);
+  }
+});
+window.tdm.onToolchainProgress?.(({ got, total }) => {
+  const tip = $('#tc-progress');
+  if (!tip) return;
+  tip.textContent = total > 0 ? `${fmtBytes(got)} / ${fmtBytes(total)}` : fmtBytes(got);
+});
+
+// ---------- 更新检查 ----------
+let updateInfo = null;
+async function checkUpdate(manual) {
+  const status = $('#update-status');
+  if (manual) status.textContent = '正在检查…';
+  const r = await window.tdm.checkUpdate();
+  if (!r.ok) {
+    status.textContent = manual ? `检查失败：${r.error}` : '';
+    return null;
+  }
+  updateInfo = r;
+  if (r.hasUpdate) {
+    status.textContent = `发现新版本 v${r.latest}（当前 v${r.current}）`;
+    $('#btn-open-release').style.display = '';
+  } else {
+    status.textContent = `已是最新版本（v${r.current}）`;
+    $('#btn-open-release').style.display = 'none';
+  }
+  return r;
+}
+$('#btn-check-update').addEventListener('click', () => checkUpdate(true));
+$('#btn-open-release').addEventListener('click', () => {
+  if (updateInfo && updateInfo.url) window.tdm.openExternal(updateInfo.url);
 });
 
 // ---------- 网址嗅探 ----------
@@ -501,6 +586,14 @@ window.tdm.onTasksUpdated(list => { tasks = list; render(); });
 window.tdm.onTaskDone(s => toast(`✔ 下载完成：${s.filename}`));
 window.tdm.onTaskError(s => { if (s.id) expandedIds.add(s.id); toast(`✖ ${s.filename}: ${s.error}`, true); });
 window.tdm.onAddFailed(s => toast(`添加失败：${s.error}`, true));
+// 启动后主进程会静默检查一次更新：有新版就提示，并把「前往下载」按钮准备好
+window.tdm.onUpdateAvailable?.(r => {
+  updateInfo = r;
+  const st = $('#update-status');
+  if (st) st.textContent = `发现新版本 v${r.latest}（当前 v${r.current}）`;
+  $('#btn-open-release').style.display = '';
+  toast(`发现新版本 v${r.latest}，可在设置里前往下载`);
+});
 
 // 启动
 (async () => { tasks = await window.tdm.listTasks(); render(); })();

@@ -3,9 +3,12 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const { UA, fmtBytes } = require('./downloader');
+const cookies = require('./cookies');
+const limiter = require('./limiter');
 
 function findFfmpeg(cfg) {
   if (cfg.ffmpegBin && fs.existsSync(cfg.ffmpegBin)) return cfg.ffmpegBin;
@@ -59,6 +62,21 @@ function describeHttpFailure(status, body) {
   return `HTTP ${status}${brief ? ' ' + brief : ''}${hint}`;
 }
 
+// 解析 #EXT-X-KEY / #EXT-X-MAP 的属性列表，例如：
+//   METHOD=AES-128,URI="key.bin",IV=0x00000000000000000000000000000001
+function parseAttrs(line) {
+  const out = {};
+  const body = line.slice(line.indexOf(':') + 1);
+  const re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
+  let m;
+  while ((m = re.exec(body))) {
+    let v = m[2];
+    if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
 function parseM3u8(text, baseUrl) {
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   if (lines.some(l => l.startsWith('#EXT-X-STREAM-INF'))) {
@@ -74,10 +92,53 @@ function parseM3u8(text, baseUrl) {
     if (!best) throw new Error('主播放列表中未找到可用的流');
     return { isMaster: true, playlistUrl: new URL(best, baseUrl).href };
   }
-  const segments = lines.filter(l => !l.startsWith('#')).map(l => new URL(l, baseUrl).href);
-  const encrypted = lines.find(l => l.startsWith('#EXT-X-KEY')) || null;
-  const initSeg = (text.match(/#EXT-X-MAP:URI="([^"]+)"/) || [])[1] || null;
-  return { isMaster: false, segments, encrypted, initSeg: initSeg ? new URL(initSeg, baseUrl).href : null };
+
+  const segments = [];
+  const keys = [];       // 与 segments 一一对应的密钥（或 null）
+  let mediaSeq = 0;
+  let currentKey = null; // { method, uri, iv }
+  let initSeg = null;
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE')) {
+      mediaSeq = Number(line.split(':')[1]) || 0;
+    } else if (line.startsWith('#EXT-X-KEY')) {
+      const a = parseAttrs(line);
+      const method = (a.METHOD || '').toUpperCase();
+      if (method === 'NONE') currentKey = null;
+      else currentKey = {
+        method,
+        uri: a.URI ? new URL(a.URI, baseUrl).href : null,
+        iv: a.IV || null
+      };
+    } else if (line.startsWith('#EXT-X-MAP')) {
+      const a = parseAttrs(line);
+      if (a.URI) initSeg = new URL(a.URI, baseUrl).href;
+    } else if (!line.startsWith('#')) {
+      segments.push(new URL(line, baseUrl).href);
+      keys.push(currentKey);
+    }
+  }
+  // 加密方式：取第一个非 NONE 的 METHOD，供上层判断是否需要解密/委派
+  const method = (keys.find(k => k && k.method) || {}).method || null;
+  return {
+    isMaster: false, segments, keys, mediaSeq, initSeg,
+    encrypted: method ? `METHOD=${method}` : null,
+    method
+  };
+}
+
+/** AES-128-CBC 解密一个分片。IV 缺省时按 HLS 规范用「媒体序号」的大端 16 字节。 */
+function decryptAes128(buf, key, ivHex, seq) {
+  let iv;
+  if (ivHex) {
+    const hex = String(ivHex).replace(/^0x/i, '');
+    iv = Buffer.from(hex.padStart(32, '0').slice(-32), 'hex');
+  } else {
+    iv = Buffer.alloc(16);
+    iv.writeBigUInt64BE(BigInt(seq >>> 0), 8);
+  }
+  const d = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  return Buffer.concat([d.update(buf), d.final()]);
 }
 
 class HlsDownloader extends EventEmitter {
@@ -92,6 +153,11 @@ class HlsDownloader extends EventEmitter {
     this.status = 'idle';
     this.error = null;
     this.segments = [];
+    // 与 segments 对齐的密钥表（AES-128 流每段可能换 key），null 表示该段未加密
+    this.segKeys = [];
+    this.mediaSeq = 0;       // EXT-X-MEDIA-SEQUENCE，缺省 IV 要用它算序号
+    this._initSeg = null;    // EXT-X-MAP 初始化分片（fMP4）
+    this._keyCache = new Map();
     // 已完成分片按「下标」记录，而不是按 URL。
     // 直播/插播场景下播放列表里会出现重复 URI，用 URL 去重会把两个分片当成一个：
     // 进度永远到不了 100%，且合并清单会引用不存在的分片文件导致 ffmpeg 失败。
@@ -136,6 +202,9 @@ class HlsDownloader extends EventEmitter {
         const meta = JSON.parse(await fsp.readFile(this._metaPath, 'utf8'));
         if (meta.url === this.url) {
           this.segments = meta.segments;
+          this.segKeys = Array.isArray(meta.keys) ? meta.keys : this.segments.map(() => null);
+          this.mediaSeq = Number(meta.mediaSeq) || 0;
+          this._initSeg = meta.initSeg || null;
           // 兼容旧格式：早期版本 done 里存的是分片 URL，新格式存下标
           const raw = meta.done || [];
           this.done = new Set(raw.map(v => (typeof v === 'number' ? v : this.segments.indexOf(v))).filter(i => i >= 0));
@@ -148,7 +217,7 @@ class HlsDownloader extends EventEmitter {
         for (let hop = 0; hop < 3; hop++) {
           let resp;
           try {
-            resp = await httpFetch(playlistUrl, { headers: this.headers });
+            resp = await httpFetch(playlistUrl, { headers: cookies.withCookies(playlistUrl, this.headers) });
           } catch (e) {
             throw new Error(`m3u8 请求失败: ${describeFetchError(e)}`);
           }
@@ -168,18 +237,25 @@ class HlsDownloader extends EventEmitter {
           }
           const parsed = parseM3u8(text, playlistUrl);
           if (parsed.isMaster) { playlistUrl = parsed.playlistUrl; continue; }
-          if (parsed.encrypted && parsed.encrypted.includes('METHOD=AES-128')) {
-            // 加密流：交给 yt-dlp 处理更稳妥（若可用），否则报错提示
+          if (parsed.method && parsed.method !== 'AES-128') {
+            // SAMPLE-AES / AES-CTR 等：内置只实现 AES-128-CBC，其余交给 yt-dlp（若有）
             const ytdlp = require('./ytdlp');
             if (ytdlp.findBinary()) return this._delegateToYtDlp();
-            throw new Error('该 HLS 流已加密 (AES-128)，请安装 yt-dlp 或 ffmpeg 后重试');
+            throw new Error(`该 HLS 流使用 ${parsed.method} 加密，内置解密只支持 AES-128，请安装 yt-dlp 后重试`);
           }
+          // AES-128 由内置解密处理：自己实现的好处是不依赖 yt-dlp，
+          // 也避免「装个工具就能下」这种把问题推给用户的提示。
           this.segments = parsed.segments;
+          this.segKeys = parsed.keys;
+          this.mediaSeq = parsed.mediaSeq;
+          this._initSeg = parsed.initSeg;
           break;
         }
         if (this.segments.length === 0) throw new Error('未解析到任何分片');
       }
       await fsp.mkdir(this.workDir, { recursive: true });
+      // fMP4 流的初始化分片要先落盘，合并时作为第一段参与 concat
+      if (this._initSeg) await this._downloadInitSegment();
       this.status = 'downloading';
       this._stopped = false;
       this._active = 0;
@@ -221,18 +297,49 @@ class HlsDownloader extends EventEmitter {
     }
   }
 
+  // 初始化分片（fMP4 的 moov 等）：体积很小，失败直接算任务失败 ——
+  // 缺了它，后面所有分片都无法被播放器/ffmpeg 解析。
+  async _downloadInitSegment() {
+    const resp = await httpFetch(this._initSeg, { headers: cookies.withCookies(this._initSeg, this.headers) });
+    if (!resp.ok) throw new Error(`初始化分片请求失败 HTTP ${resp.status}`);
+    const buf = Buffer.from(await resp.arrayBuffer());
+    await fsp.writeFile(path.join(this.workDir, 'init.seg'), buf);
+  }
+
+  async _getKey(key) {
+    if (!key || !key.uri) throw new Error('播放列表声明了加密，但没有给出密钥地址（URI）');
+    if (this._keyCache.has(key.uri)) return this._keyCache.get(key.uri);
+    const resp = await httpFetch(key.uri, { headers: cookies.withCookies(key.uri, this.headers) });
+    if (!resp.ok) throw new Error(`密钥请求失败 HTTP ${resp.status}（密钥可能也需要 Cookie/Referer）`);
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length !== 16) throw new Error(`密钥长度异常：${buf.length} 字节（AES-128 应为 16 字节）`);
+    this._keyCache.set(key.uri, buf);
+    return buf;
+  }
+
   async _fetchSegment(idx) {
     this._active = (this._active || 0) + 1;
     const url = this.segments[idx];
     try {
       let resp;
       try {
-        resp = await httpFetch(url, { headers: this.headers });
+        resp = await httpFetch(url, { headers: cookies.withCookies(url, this.headers) });
       } catch (e) {
         throw new Error(describeFetchError(e));
       }
       if (!resp.ok) throw new Error(`分片请求失败 HTTP ${resp.status}`);
-      const buf = Buffer.from(await resp.arrayBuffer());
+      let buf = Buffer.from(await resp.arrayBuffer());
+      // AES-128：密钥按段的序号（mediaSeq + idx）推导缺省 IV
+      const key = this.segKeys[idx];
+      if (key && key.method === 'AES-128') {
+        const keyBuf = await this._getKey(key);
+        try {
+          buf = decryptAes128(buf, keyBuf, key.iv, this.mediaSeq + idx);
+        } catch (e) {
+          throw new Error(`分片解密失败：${e.message}（密钥可能已过期，用「嗅探」重新抓取播放地址）`);
+        }
+      }
+      await limiter.take(buf.length);
       const name = String(idx).padStart(6, '0') + '.seg';
       await fsp.writeFile(path.join(this.workDir, name), buf);
       this.done.add(idx);
@@ -264,7 +371,8 @@ class HlsDownloader extends EventEmitter {
     this._persistT = setTimeout(async () => {
       this._persistT = null;
       await fsp.writeFile(this._metaPath, JSON.stringify({
-        url: this.url, segments: this.segments, done: [...this.done], downloaded: this.downloaded
+        url: this.url, segments: this.segments, done: [...this.done], downloaded: this.downloaded,
+        keys: this.segKeys, mediaSeq: this.mediaSeq, initSeg: this._initSeg
       })).catch(() => {});
     }, 2000);
   }
@@ -273,8 +381,9 @@ class HlsDownloader extends EventEmitter {
     try {
       const ffmpeg = findFfmpeg(require('./config').load());
       const listFile = path.join(this.workDir, 'list.txt');
-      const lines = this.segments.map((_, i) => `file '${String(i).padStart(6, '0')}.seg'`);
-      await fsp.writeFile(listFile, lines.join('\n'));
+      const names = this.segments.map((_, i) => `file '${String(i).padStart(6, '0')}.seg'`);
+      if (this._initSeg && fs.existsSync(path.join(this.workDir, 'init.seg'))) names.unshift("file 'init.seg'");
+      await fsp.writeFile(listFile, names.join('\n'));
       this.status = 'merging'; this._emitProgress();
       await new Promise((resolve, reject) => {
         const p = spawn(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', this.filePath], { windowsHide: true });
@@ -310,4 +419,7 @@ class HlsDownloader extends EventEmitter {
   }
 }
 
-module.exports = { HlsDownloader, parseM3u8, findFfmpeg, setFetcher, describeFetchError, describeHttpFailure };
+module.exports = {
+  HlsDownloader, parseM3u8, parseAttrs, decryptAes128, findFfmpeg, setFetcher,
+  describeFetchError, describeHttpFailure
+};

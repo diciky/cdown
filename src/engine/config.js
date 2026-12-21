@@ -31,7 +31,14 @@ const DEFAULTS = {
   hfThreads: 16,         // HuggingFace 大文件默认线程数
   douyinQuality: 'best', // 抖音默认清晰度：best | 1080 | 720 | 540 | lowest
   clipboardMonitor: true, // 自动识别剪贴板链接并询问添加
-  serverPort: 8780       // 本地 API 端口（浏览器扩展通信用，仅监听 127.0.0.1）
+  serverPort: 8780,      // 本地 API 端口（浏览器扩展通信用，仅监听 127.0.0.1）
+  // ---------- 0.5.0 新增 ----------
+  speedLimitKBps: 0,     // 全局限速（KB/s），0 = 不限速；所有任务共享同一配额
+  proxy: '',             // 代理：http://127.0.0.1:7890 / socks5://127.0.0.1:1080，留空走系统代理
+  cookiesPath: '',       // Netscape 格式 cookies.txt（B站 1080P、会员内容、短剧登录态）
+  shutdownWhenDone: false, // 队列全部完成后自动关机（守候式下载）
+  autoCheckUpdate: true,   // 启动后静默检查新版本
+  historyLimit: 200        // 任务历史保留条数，超出后丢弃最旧的已结束任务
 };
 
 let cache = null;

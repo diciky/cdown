@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, nativeImage, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { spawn } = require('child_process');
 
 const IS_MAC = process.platform === 'darwin';
 
@@ -25,6 +26,11 @@ const config = require('../engine/config');
 const sniffer = require('../engine/sniffer');
 const douyin = require('../engine/douyin');
 const m3u8 = require('../engine/m3u8');
+const downloader = require('../engine/downloader');
+const limiter = require('../engine/limiter');
+const cookies = require('../engine/cookies');
+const toolchain = require('../engine/toolchain');
+const updater = require('./updater');
 const { UA } = require('../engine/downloader');
 const { resolveRevealTarget } = require('./reveal');
 
@@ -41,15 +47,26 @@ const queue = new Queue();
 // 队列本身不依赖 Electron，因此 queue.js 依然能在 CLI 与单测环境里被 require。
 queue.setDouyinResolver((url, opts = {}) => douyin.resolve(url, opts.quality));
 
-// ---------- HLS 取数走 Chromium 网络栈 ----------
-// 部分站点（典型是 Cloudflare 前置）按 TLS 指纹拦截非浏览器客户端：
-// Node 原生 fetch 连 TLS 握手都过不去，直接 ECONNRESET，而 undici 会把这个原因
-// 包成一句毫无信息量的 "fetch failed"。换成 session.fetch 走 Chromium 的 TLS 栈
-// 与 HTTP/2 后，这类站点就能正常返回（实测 media.huangguotv.com）。
-//
-// 注入点在 engine/m3u8.js —— 引擎本身仍不依赖 Electron，
-// CLI 与单测没有注入时自动退回 Node 原生 fetch。
-m3u8.setFetcher((url, init) => session.defaultSession.fetch(url, init));
+// ---------- 网络配置：代理 / 限速 / Cookie ----------
+// 三件套集中在一个函数里落地，避免出现「界面走代理、下载却没走」这种最难排查的情况：
+//   1) 代理设置进 Chromium session，界面、探测、HLS 分片全部继承；
+//   2) HTTP / HLS / 嗅探的 fetch 都注入 session.fetch，从而继承代理与 Chromium 的 TLS 栈
+//      （顺带绕过按 TLS 指纹拦截非浏览器客户端的站点）；
+//   3) 限速交给全局令牌桶；yt-dlp 与 aria2 各自有独立限速参数，由引擎读取配置后透传。
+const viaChromium = (url, init) => session.defaultSession.fetch(url, init);
+m3u8.setFetcher(viaChromium);
+downloader.setFetcher(viaChromium);
+sniffer.setFetcher(viaChromium);
+
+function applyNetwork(cfg) {
+  limiter.setLimitKBps(cfg.speedLimitKBps || 0);
+  cookies.setPath(cfg.cookiesPath || '');
+  try {
+    // proxyRules = system 表示跟随系统代理；给出 URL 时覆盖系统设置
+    const proxyRules = cfg.proxy ? String(cfg.proxy) : 'system';
+    session.defaultSession.setProxy({ proxyRules, proxyBypassRules: '<local>' }).catch(() => {});
+  } catch { /* 无 session 环境（CLI/测试）忽略 */ }
+}
 
 // 统一的安全发送：窗口可能已被关闭（macOS 关窗后应用仍在运行）
 function send(channel, payload) {
@@ -126,15 +143,76 @@ queue.on('done', s => {
 queue.on('error', s => { push(); send('task-error', s); });
 queue.on('add-failed', s => { send('add-failed', s); });
 
+// ---------- 全部完成后关机 ----------
+// 只做「提醒 + 延时执行」而不是静默关机：守候式下载往往是过夜任务，
+// 用户第二天回来发现电脑关了却不知道是软件干的，体验更糟。
+let shutdownTimer = null;
+let shutdownPrompting = false;
+function resetShutdownState() {
+  clearTimeout(shutdownTimer);
+  shutdownTimer = null;
+  shutdownPrompting = false;
+}
+
+function shutdownNow() {
+  const [cmd, args] = process.platform === 'win32'
+    ? ['shutdown', ['/s', '/t', '0']]
+    : process.platform === 'darwin'
+      ? ['osascript', ['-e', 'tell app "System Events" to shut down']]
+      : ['systemctl', ['poweroff']];
+  try { spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref(); } catch { /* 权限不足等，忽略 */ }
+}
+
+queue.on('idle', async () => {
+  if (!config.load().shutdownWhenDone || shutdownPrompting) return;
+  shutdownPrompting = true;
+  if (!isWinAlive()) { shutdownNow(); return; }
+  const p = dialog.showMessageBox(win, {
+    type: 'question',
+    buttons: ['立即关机', '取消'],
+    defaultId: 1,
+    cancelId: 1,
+    title: '全部任务已完成',
+    message: '全部任务已完成',
+    detail: 'CDown 将在 60 秒后自动关机，点「取消」可留在当前界面。'
+  });
+  shutdownTimer = setTimeout(shutdownNow, 60 * 1000);
+  const r = await p;
+  clearTimeout(shutdownTimer);
+  shutdownTimer = null;
+  if (r.response === 0) shutdownNow();
+  else shutdownPrompting = false; // 用户取消后，下次全部完成再问一遍
+});
+
 ipcMain.handle('tasks:list', async () => { await queue.loadPersisted(); return queue.snapshotAll(); });
-ipcMain.handle('tasks:add', async (_e, { url, threads, filename, format, formatExt, quality }) => { const id = await queue.add(url, { threads, filename, format, formatExt, quality }); push(); return id; });
+ipcMain.handle('tasks:add', async (_e, { url, threads, filename, format, formatExt, quality }) => { resetShutdownState(); const id = await queue.add(url, { threads, filename, format, formatExt, quality }); push(); return id; });
 ipcMain.handle('tasks:pause', async (_e, id) => { await queue.pause(id); push(); });
 ipcMain.handle('tasks:resume', async (_e, id) => { await queue.resume(id); push(); });
 ipcMain.handle('tasks:remove', async (_e, id) => { await queue.remove(id); push(); });
 ipcMain.handle('tasks:pauseAll', async () => { await queue.pauseAll(); push(); });
 ipcMain.handle('tasks:clearCompleted', async () => { await queue.clearCompleted(); push(); });
 ipcMain.handle('tasks:restart', async (_e, id) => { await queue.restart(id); push(); });
+ipcMain.handle('tasks:priority', async (_e, { id, priority }) => { await queue.setPriority(id, priority); push(); });
 ipcMain.handle('sniff:url', async (_e, url) => sniffer.sniff(url));
+
+// ---------- 更新检查 ----------
+ipcMain.handle('update:check', async () => updater.checkForUpdate(app.getVersion()));
+ipcMain.handle('shell:openExternal', async (_e, url) => {
+  if (!/^https?:\/\//i.test(String(url || ''))) return { ok: false, error: '仅支持 http/https 链接' };
+  await shell.openExternal(url);
+  return { ok: true };
+});
+
+// ---------- 工具链（按需下载可执行文件） ----------
+ipcMain.handle('toolchain:status', () => toolchain.status());
+ipcMain.handle('toolchain:downloadYtdlp', async () => {
+  try {
+    const p = await toolchain.downloadYtDlp((got, total) => send('toolchain-progress', { got, total }));
+    return { ok: true, path: p };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
 
 // ---------- 链接类型预检 ----------
 // 用户经常把「视频详情页 / 文章页」当下载地址粘进来，那种地址确实返回 200，
@@ -202,10 +280,20 @@ ipcMain.handle('config:set', (_e, patch) => {
   const cfg = config.save(patch);
   if ('clipboardMonitor' in patch) startClipboardMonitor();
   if ('serverPort' in patch) startApiServer();
+  if ('speedLimitKBps' in patch || 'proxy' in patch || 'cookiesPath' in patch) applyNetwork(cfg);
   return cfg;
 });
 ipcMain.handle('dialog:chooseDir', async () => {
   const opts = { properties: ['openDirectory'] };
+  const r = isWinAlive() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+  return r.canceled ? null : r.filePaths[0];
+});
+// Cookie 文件选择：cookies.txt 通常没有固定扩展名，过滤只做提示不做限制
+ipcMain.handle('dialog:chooseCookie', async () => {
+  const opts = {
+    properties: ['openFile'],
+    filters: [{ name: 'Cookie 文本', extensions: ['txt', 'cookies'] }, { name: '全部文件', extensions: ['*'] }]
+  };
   const r = isWinAlive() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
   return r.canceled ? null : r.filePaths[0];
 });
@@ -295,6 +383,8 @@ function startApiServer() {
 
 app.whenReady().then(async () => {
   await queue.loadPersisted();
+  // 代理 / 限速 / Cookie 必须在创建窗口与任何下载前生效
+  applyNetwork(config.load());
   buildMenu();
   // 开发模式下 Dock 显示 Electron 图标，用项目图标替换
   if (IS_MAC && !app.isPackaged && app.dock) {
@@ -306,6 +396,13 @@ app.whenReady().then(async () => {
   createWindow();
   startClipboardMonitor();
   startApiServer();
+  // 启动 6 秒后静默检查更新：不与首屏加载抢带宽，失败也不打扰用户
+  if (config.load().autoCheckUpdate !== false) {
+    setTimeout(async () => {
+      const r = await updater.checkForUpdate(app.getVersion());
+      if (r.ok && r.hasUpdate) send('update-available', r);
+    }, 6000);
+  }
   // 用主窗口引用判断，而不是 BrowserWindow.getAllWindows().length：
   // 抖音解析的隐藏窗口会让后者恒为非零，导致点 Dock 图标重建不出窗口。
   app.on('activate', () => { if (!isWinAlive()) createWindow(); });

@@ -5,6 +5,13 @@
 //   3) 普通网页 → 抓取 HTML，解析 <video>/<audio>/<source>/og:video 标签
 //      + 全文扫描媒体/文件直链（含内嵌 JS）+ 相对路径资源
 const { UA } = require('./downloader');
+const cookies = require('./cookies');
+
+// 与 downloader/m3u8 一致：主进程注入 Chromium 网络栈后，
+// 嗅探也能走代理、并绕过按 TLS 指纹拦截的站点。
+let fetchImpl = null;
+function setFetcher(fn) { fetchImpl = typeof fn === 'function' ? fn : null; }
+function httpFetch(url, init) { return (fetchImpl || fetch)(url, init); }
 
 const MEDIA_EXTS = ['m3u8', 'mpd', 'mp4', 'm4s', 'ts', 'flv', 'webm', 'mkv', 'mov', 'avi', 'mp3', 'm4a', 'aac', 'flac', 'ogg', 'wav', 'opus'];
 const FILE_EXTS = ['zip', 'rar', '7z', 'gz', 'tar', 'pdf', 'exe', 'msi', 'dmg', 'apk', 'iso', 'torrent', 'epub', 'srt', 'csv', 'xlsx', 'docx', 'pptx'];
@@ -66,13 +73,13 @@ async function fetchPage(url, timeoutMs = 20000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, {
+    const resp = await httpFetch(url, {
       signal: ctrl.signal, redirect: 'follow',
-      headers: {
+      headers: cookies.withCookies(url, {
         'User-Agent': UA,
         'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
-      }
+      })
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const ctype = resp.headers.get('content-type') || '';
@@ -195,4 +202,4 @@ async function sniff(url) {
   }
 }
 
-module.exports = { sniff, isDirectFile, isVideoSite, fetchPage, extractFromHtml, fileLabel, looksLocked, LOCKED_MSG };
+module.exports = { sniff, isDirectFile, isVideoSite, fetchPage, extractFromHtml, fileLabel, looksLocked, LOCKED_MSG, setFetcher };

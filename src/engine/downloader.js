@@ -6,8 +6,19 @@ const fsp = require('fs/promises');
 const path = require('path');
 const { Readable } = require('stream');
 const { EventEmitter } = require('events');
+const cookies = require('./cookies');
+const limiter = require('./limiter');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 TDMFast/0.1';
+
+// ---------- HTTP 取数：可注入 ----------
+// 与 m3u8.js 同一套思路：主进程注入基于 Electron session.fetch 的实现后，
+// 下载请求会走 Chromium 网络栈 —— 既继承系统/自定义代理设置，
+// 也能绕过按 TLS 指纹拦截非浏览器客户端的站点。
+// 未注入时（CLI / 单测）退回 Node 原生 fetch，引擎仍然不依赖 Electron。
+let fetchImpl = null;
+function setFetcher(fn) { fetchImpl = typeof fn === 'function' ? fn : null; }
+function httpFetch(url, init) { return (fetchImpl || fetch)(url, init); }
 
 function fmtBytes(n) {
   if (!Number.isFinite(n)) return '-';
@@ -56,9 +67,11 @@ async function resolveTarget(url, headers = {}) {
   const merged = { 'user-agent': UA, ...headers };
   for (let hop = 0; hop < 8; hop++) {
     const isHF = /huggingface\.co/.test(current);
-    const resp = await fetch(current, {
+    // Cookie 按每一跳的实际域名匹配：跨域重定向到 CDN 时不该把源站 cookie 带过去
+    const hopHeaders = cookies.withCookies(current, merged);
+    const resp = await httpFetch(current, {
       method: 'GET',
-      headers: isHF ? { ...merged, range: 'bytes=0-0', 'accept-encoding': 'identity' } : merged,
+      headers: isHF ? { ...hopHeaders, range: 'bytes=0-0', 'accept-encoding': 'identity' } : hopHeaders,
       redirect: 'manual'
     });
     if ([301, 302, 303, 307, 308].includes(resp.status)) {
@@ -352,8 +365,9 @@ class HttpDownloader extends EventEmitter {
         try {
           const from = seg.start + seg.done;
           const range = `bytes=${from}-${seg.end === -1 ? '' : seg.end}`;
-          const resp = await fetch(this.finalUrl || this.url, {
-            headers: { ...this.headers, range },
+          const reqUrl = this.finalUrl || this.url;
+          const resp = await httpFetch(reqUrl, {
+            headers: cookies.withCookies(reqUrl, { ...this.headers, range }),
             signal: ac.signal,
             redirect: seg.end === -1 ? 'follow' : 'manual'
           });
@@ -362,6 +376,9 @@ class HttpDownloader extends EventEmitter {
           }
           const stream = Readable.fromWeb(resp.body);
           for await (const buf of stream) {
+            if (this._stopped) { stream.destroy(); break; }
+            // 全局配额：限速在写盘前生效，读得快也只是在内存里等一下
+            await limiter.take(buf.length);
             if (this._stopped) { stream.destroy(); break; }
             await this.fd.write(buf, 0, buf.length, seg.start + seg.done);
             seg.done += buf.length;
@@ -449,4 +466,7 @@ class HttpDownloader extends EventEmitter {
   }
 }
 
-module.exports = { HttpDownloader, resolveTarget, fmtBytes, UA, isHtmlResponse, isHtmlDocumentUrl, htmlPageError };
+module.exports = {
+  HttpDownloader, resolveTarget, fmtBytes, UA, setFetcher,
+  isHtmlResponse, isHtmlDocumentUrl, htmlPageError
+};

@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('tdm', {
   pauseAll: () => ipcRenderer.invoke('tasks:pauseAll'),
   clearCompleted: () => ipcRenderer.invoke('tasks:clearCompleted'),
   restart: id => ipcRenderer.invoke('tasks:restart', id),
+  setPriority: (id, priority) => ipcRenderer.invoke('tasks:priority', { id, priority }),
   sniffUrl: url => ipcRenderer.invoke('sniff:url', url),
   probeUrl: url => ipcRenderer.invoke('probe:url', url),
   douyinExtract: url => ipcRenderer.invoke('douyin:extract', url),
@@ -18,6 +19,7 @@ contextBridge.exposeInMainWorld('tdm', {
   appVersion: () => ipcRenderer.invoke('app:version'),
   setConfig: patch => ipcRenderer.invoke('config:set', patch),
   chooseDir: () => ipcRenderer.invoke('dialog:chooseDir'),
+  chooseCookieFile: () => ipcRenderer.invoke('dialog:chooseCookie'),
   showItem: p => ipcRenderer.invoke('shell:showItem', p),
   onTasksUpdated: cb => ipcRenderer.on('tasks-updated', (_e, tasks) => cb(tasks)),
   onTaskDone: cb => ipcRenderer.on('task-done', (_e, s) => cb(s)),
@@ -25,5 +27,11 @@ contextBridge.exposeInMainWorld('tdm', {
   onAddFailed: cb => ipcRenderer.on('add-failed', (_e, s) => cb(s)),
   onClipboardUrl: cb => ipcRenderer.on('clipboard-url', (_e, url) => cb(url)),
   markClipboardHandled: () => ipcRenderer.invoke('clipboard:markHandled'),
-  copyText: text => ipcRenderer.invoke('clipboard:copyText', text)
+  copyText: text => ipcRenderer.invoke('clipboard:copyText', text),
+  checkUpdate: () => ipcRenderer.invoke('update:check'),
+  openExternal: url => ipcRenderer.invoke('shell:openExternal', url),
+  toolchainStatus: () => ipcRenderer.invoke('toolchain:status'),
+  downloadYtdlp: () => ipcRenderer.invoke('toolchain:downloadYtdlp'),
+  onUpdateAvailable: cb => ipcRenderer.on('update-available', (_e, info) => cb(info)),
+  onToolchainProgress: cb => ipcRenderer.on('toolchain-progress', (_e, p) => cb(p))
 });

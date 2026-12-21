@@ -7,6 +7,8 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const { UA, fmtBytes } = require('./downloader');
+const cookies = require('./cookies');
+const toolchain = require('./toolchain');
 
 // Windows 中文环境 Python 管道输出默认 GBK，强制 UTF-8 避免标题乱码
 function ytdlpEnv() {
@@ -14,7 +16,6 @@ function ytdlpEnv() {
 }
 
 const IS_WIN = process.platform === 'win32';
-const BIN_NAME = IS_WIN ? 'yt-dlp.exe' : 'yt-dlp';
 
 // 缺依赖时的可操作提示：Windows 走手动放文件，macOS/Linux 更推荐包管理器
 function missingHint() {
@@ -24,20 +25,28 @@ function missingHint() {
 }
 
 function findBinary() {
+  // 查找顺序由 toolchain 统一维护：配置路径 → 用户数据目录（按需下载）→ 项目 bin → 打包 resources/bin
+  return toolchain.find('ytdlp');
+}
+
+// 代理 / Cookie / 限速这类「每次都该带上」的通用参数。
+// 放在一个函数里，避免 -J 探测和正式下载用了不同的网络配置 ——
+// 否则会出现「探测得到画质、下载却 403」这种最难排查的组合。
+function commonArgs({ forDownload = false } = {}) {
   const cfg = require('./config').load();
-  if (cfg.ytdlpBin && fs.existsSync(cfg.ytdlpBin)) return cfg.ytdlpBin;
-  // 开发环境：项目 bin/；打包后：resources/bin/（electron-builder extraResources）
-  const name = BIN_NAME;
-  const candidates = [path.join(__dirname, '..', '..', 'bin', name)];
-  if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'bin', name));
-  for (const c of candidates) if (fs.existsSync(c)) return c;
-  return null; // 由调用方决定是否尝试 PATH
+  const a = [];
+  if (cfg.proxy) a.push('--proxy', String(cfg.proxy));
+  const ck = cookies.existingFile();
+  if (ck) a.push('--cookies', ck);
+  const kbps = Number(cfg.speedLimitKBps) || 0;
+  if (forDownload && kbps > 0) a.push('--limit-rate', `${kbps}K`);
+  return a;
 }
 
 function probe(url) {
   return new Promise((resolve, reject) => {
     const bin = findBinary() || 'yt-dlp';
-    const p = spawn(bin, ['-J', '--no-warnings', '--no-playlist', '--encoding', 'utf-8', url], { windowsHide: true, env: ytdlpEnv() });
+    const p = spawn(bin, ['-J', '--no-warnings', '--no-playlist', '--encoding', 'utf-8', ...commonArgs(), url], { windowsHide: true, env: ytdlpEnv() });
     const chunks = [];
     const errChunks = [];
     p.stdout.on('data', d => chunks.push(d));
@@ -64,7 +73,7 @@ function probe(url) {
 function probeFormats(url) {
   return new Promise((resolve, reject) => {
     const bin = findBinary() || 'yt-dlp';
-    const p = spawn(bin, ['-J', '--no-warnings', '--no-playlist', '--encoding', 'utf-8', url], { windowsHide: true, env: ytdlpEnv() });
+    const p = spawn(bin, ['-J', '--no-warnings', '--no-playlist', '--encoding', 'utf-8', ...commonArgs(), url], { windowsHide: true, env: ytdlpEnv() });
     const chunks = [];
     const errChunks = [];
     p.stdout.on('data', d => chunks.push(d));
@@ -154,6 +163,7 @@ class YtDlpDownloader extends EventEmitter {
       '--encoding', 'utf-8',
       '--concurrent-fragments', '8',
       '--user-agent', UA,
+      ...commonArgs({ forDownload: true }),
       '-f', this.format || 'bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b',
       '--merge-output-format', 'mp4',
       // 完成后把真实最终路径写入 UTF-8 文件（绕过控制台编码，根治显示名乱码）

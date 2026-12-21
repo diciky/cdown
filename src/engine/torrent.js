@@ -21,6 +21,10 @@ function findAria2(cfg = {}) {
   const cands = [];
   if (cfg.aria2Bin) cands.push(cfg.aria2Bin);
   const root = path.join(__dirname, '..', '..');
+  // 用户按需下载的二进制（可写目录），优先级高于只读的随包版本
+  const dataBin = path.join(require('./config').DATA_DIR, 'bin');
+  cands.push(path.join(dataBin, 'aria2', BIN_NAME));
+  cands.push(path.join(dataBin, BIN_NAME));
   // 随包分发（electron-builder extraResources 会放到 resources/ 下）
   cands.push(path.join(root, 'bin', 'aria2', BIN_NAME));
   cands.push(path.join(root, 'bin', BIN_NAME));
@@ -190,6 +194,11 @@ class TorrentDownloader extends EventEmitter {
     ].filter(Boolean);
     if (this.trackers) a.push('--bt-tracker=' + this.trackers);
     if (this.maxPeers > 0) a.push(`--bt-max-peers=${this.maxPeers}`);
+    // 代理与限速：aria2 各自有独立参数名，且 --all-proxy 对所有协议生效
+    const cfg = require('./config').load();
+    if (cfg.proxy) a.push(`--all-proxy=${cfg.proxy}`);
+    const kbps = Number(cfg.speedLimitKBps) || 0;
+    if (kbps > 0) a.push(`--max-overall-download-limit=${kbps}K`);
     return a;
   }
 

@@ -122,11 +122,27 @@ class Queue extends EventEmitter {
   setDouyinResolver(fn) { this._douyinResolver = fn; }
 
   async _persist() {
+    // 历史裁剪：tasks.json 会随使用无限增长（每条记录含 url/路径/错误信息），
+    // 上千条后启动解析明显变慢。只丢弃「已结束且没有 worker」的最旧记录，
+    // 不碰进行中/暂停的任务 —— 用户看不出差别，但文件不会无限膨胀。
+    const limit = Math.max(20, Number(require('./config').load().historyLimit) || 200);
+    if (this.tasks.size > limit) {
+      const candidates = [...this.tasks.values()]
+        .filter(t => !t.worker && (t.status === 'completed' || t.status === 'error'))
+        .sort((a, b) => a.createdAt - b.createdAt);
+      let overflow = this.tasks.size - limit;
+      for (const t of candidates) {
+        if (overflow <= 0) break;
+        this.tasks.delete(t.id);
+        overflow--;
+      }
+    }
     const arr = [...this.tasks.values()].map(t => ({
       id: t.id, url: t.url, type: t.type, status: t.status,
       filePath: t.filePath, filename: t.filename, threads: t.threads,
       size: t.size, downloaded: t.downloaded, error: t.error, createdAt: t.createdAt,
       format: t.format || null,
+      priority: t.priority || 0,
       // 抖音任务需要额外持久化：直链会过期，重启后要重新解析；
       // quality 也必须记住，否则恢复时会退回全局默认清晰度、换到另一档流
       kind: t.kind || null, source: t.source || null, meta: t.meta || null,
@@ -146,7 +162,7 @@ class Queue extends EventEmitter {
       };
       // kind 以任务记录为准：下载器的 snapshot 只会报自己的实现类型（http），
       // 而界面上要区分出「抖音」这种走同一条 HTTP 引擎但来源不同的任务。
-      return { ...s, kind: t.kind || s.kind, source: t.source || getSource(t.url), meta: t.meta || null };
+      return { ...s, kind: t.kind || s.kind, source: t.source || getSource(t.url), meta: t.meta || null, priority: t.priority || 0 };
     });
   }
 
@@ -200,7 +216,9 @@ class Queue extends EventEmitter {
     const task = {
       id, url, type, source, status: 'pending', filePath, filename, threads,
       size: -1, downloaded: 0, error: null, createdAt: Date.now(), worker: null,
-      format: opts.format || null, headers, directUrl, kind, meta, quality
+      format: opts.format || null, headers, directUrl, kind, meta, quality,
+      // 优先级 > 0 的任务插队：排队中按「优先级降序 + 创建时间升序」派发
+      priority: Number(opts.priority) || 0
     };
     this.tasks.set(id, task);
     await this._persist();
@@ -213,8 +231,34 @@ class Queue extends EventEmitter {
     const cfg = require('./config').load();
     const running = [...this.tasks.values()].filter(t => t.status === 'downloading' || t.status === 'probing' || t.status === 'merging').length;
     const slots = Math.max(0, cfg.maxConcurrent - running);
-    const pending = [...this.tasks.values()].filter(t => t.status === 'pending').slice(0, slots);
+    const pending = [...this.tasks.values()]
+      .filter(t => t.status === 'pending')
+      .sort((a, b) => (b.priority || 0) - (a.priority || 0) || a.createdAt - b.createdAt)
+      .slice(0, slots);
     pending.forEach(t => this._startTask(t));
+  }
+
+  // 置顶 / 取消置顶：只影响尚未开始的任务，已在下载的不会被打断
+  async setPriority(id, priority) {
+    const t = this.tasks.get(id);
+    if (!t) return;
+    t.priority = Number(priority) > 0 ? Number(priority) : 0;
+    await this._persist();
+    this.emit('progress');
+    if (t.status === 'pending') this._maybeStart();
+  }
+
+  // 队列是否彻底空闲（没有排队/探测/下载/合并中的任务）。
+  // 用于「全部完成后关机」这类守候场景 —— 由主进程决定怎么提示与执行。
+  _checkIdle() {
+    const tasks = [...this.tasks.values()];
+    const busy = tasks.some(t =>
+      t.status === 'pending' || t.status === 'probing' || t.status === 'downloading' || t.status === 'merging');
+    // 用户手动暂停也是「没在下载」，但那不是下载完成 ——
+    // 不排除的话，勾了「完成后关机」的人一按全部暂停就会被关机。
+    const paused = tasks.some(t => t.status === 'paused');
+    const completed = tasks.some(t => t.status === 'completed');
+    if (!busy && !paused && completed) this.emit('idle');
   }
 
   async _startTask(task) {
@@ -290,11 +334,11 @@ class Queue extends EventEmitter {
         // 用 yt-dlp 回报的真实最终文件纠正显示名与路径（自愈历史乱码名）
         if (s.filename) { task.filename = s.filename; }
         if (s.filePath) { task.filePath = s.filePath; }
-        this.emit('done', s); await this._persist(); this._maybeStart();
+        this.emit('done', s); await this._persist(); this._maybeStart(); this._checkIdle();
       });
       worker.on('error', async s => {
         task.status = 'error'; task.error = s.error;
-        this.emit('error', s); await this._persist(); this._maybeStart();
+        this.emit('error', s); await this._persist(); this._maybeStart(); this._checkIdle();
       });
       task.status = 'downloading';
       await worker.start();
@@ -302,7 +346,7 @@ class Queue extends EventEmitter {
     } catch (e) {
       task.status = 'error'; task.error = e.message;
       this.emit('error', { id: task.id, error: e.message, status: 'error', kind: task.type, filename: task.filename, progress: 0, speedText: '-', sizeText: '-', activeThreads: 0, segments: 0, url: task.url, filePath: task.filePath });
-      await this._persist(); this._maybeStart();
+      await this._persist(); this._maybeStart(); this._checkIdle();
     } finally {
       task._starting = false;
     }
@@ -381,6 +425,7 @@ class Queue extends EventEmitter {
     await this._persist();
     this.emit('progress');
     this._maybeStart();
+    this._checkIdle();
   }
 
   async clearCompleted() {
