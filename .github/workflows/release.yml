@@ -83,21 +83,22 @@ jobs:
         continue-on-error: true
         run: bash scripts/fetch-ffmpeg.sh
 
-      - name: 构建安装包
+      # 注意：不能把 CSC_LINK 设成空字符串 —— electron-builder 会把空值当成路径，
+      # 报 "not a file" 直接失败。所以用两个互斥的 step 区分「有证书 / 无证书」。
+      - name: 构建安装包（签名）
+        if: ${{ runner.os == 'macOS' && secrets.MAC_CERT_P12 != '' }}
         shell: bash
         env:
-          # 有证书 secret 时自动签名，没有则显式走未签名，避免 electron-builder 反复探测
           CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
-          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.MAC_CERT_P12 != '' && 'true' || 'false' }}
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            npx electron-builder --win --publish never
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            npx electron-builder --mac --publish never
-          else
-            npx electron-builder --linux --publish never
-          fi
+        run: bash scripts/ci-build.sh
+
+      - name: 构建安装包（未签名）
+        if: ${{ runner.os != 'macOS' || secrets.MAC_CERT_P12 == '' }}
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: bash scripts/ci-build.sh
 
       - name: 同步扩展版本
         shell: bash
