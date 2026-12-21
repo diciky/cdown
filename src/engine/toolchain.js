@@ -62,13 +62,16 @@ function ytdlpUrl() {
 
 // 下载到用户数据目录。onProgress(已下载, 总大小) 由界面显示进度。
 // 先写 .part 再改名：下载中断不会留下一个「看起来存在但跑不起来」的二进制。
-async function downloadYtDlp(onProgress) {
-  const dir = dataBinDir();
+//
+// ffmpeg 用 ffmpeg-static 的 GitHub Releases 单文件资产（darwin-arm64 / linux-x64 / win32-x64），
+// 而不是官网的 zip / tar.xz：解包需要依赖系统解压工具，在 Windows 上还要区分
+// PowerShell 与 bsdtar；单文件下载与 yt-dlp 走同一条路径，出错面最小。
+async function downloadBinary({ url, dest, label, minBytes, onProgress }) {
+  const dir = path.dirname(dest);
   await fsp.mkdir(dir, { recursive: true });
-  const dest = path.join(dir, 'yt-dlp' + EXE);
   const tmp = dest + '.part';
-  const resp = await fetch(ytdlpUrl(), { redirect: 'follow' });
-  if (!resp.ok) throw new Error(`下载 yt-dlp 失败：HTTP ${resp.status}`);
+  const resp = await fetch(url, { redirect: 'follow' });
+  if (!resp.ok) throw new Error(`下载 ${label} 失败：HTTP ${resp.status}`);
   const total = Number(resp.headers.get('content-length')) || 0;
   const chunks = [];
   let got = 0;
@@ -78,12 +81,41 @@ async function downloadYtDlp(onProgress) {
     if (onProgress) onProgress(got, total);
   }
   const buf = Buffer.concat(chunks);
-  // 正常体积 25–40MB；明显过小说明拿到的是错误页而不是二进制
-  if (buf.length < 5 * 1024 * 1024) throw new Error(`yt-dlp 文件异常（${buf.length} 字节），下载源可能被拦截`);
+  // 明显过小说明拿到的是错误页 / 限流页而不是二进制
+  if (buf.length < minBytes) throw new Error(`${label} 文件异常（${buf.length} 字节），下载源可能被拦截`);
   await fsp.writeFile(tmp, buf);
   if (!IS_WIN) await fsp.chmod(tmp, 0o755);
   await fsp.rename(tmp, dest);
   return dest;
 }
 
-module.exports = { find, status, downloadYtDlp, dataBinDir, ytdlpUrl };
+async function downloadYtDlp(onProgress) {
+  return downloadBinary({
+    url: ytdlpUrl(),
+    dest: path.join(dataBinDir(), 'yt-dlp' + EXE),
+    label: 'yt-dlp',
+    minBytes: 5 * 1024 * 1024,
+    onProgress
+  });
+}
+
+// ffmpeg 也按平台给单文件资产；Linux 用 GPL 构建（含 libx264），ARM 机器取 arm64 版本
+function ffmpegUrl() {
+  const base = 'https://github.com/eugeneware/ffmpeg-static/releases/latest/download';
+  const arm = process.arch === 'arm64';
+  if (IS_WIN) return `${base}/ffmpeg-win32-x64`; // Windows ARM64 可运行 x64 二进制（系统模拟）
+  if (process.platform === 'darwin') return `${base}/ffmpeg-darwin-${arm ? 'arm64' : 'x64'}`;
+  return `${base}/ffmpeg-linux-${arm ? 'arm64' : 'x64'}`;
+}
+
+async function downloadFfmpeg(onProgress) {
+  return downloadBinary({
+    url: ffmpegUrl(),
+    dest: path.join(dataBinDir(), 'ffmpeg' + EXE),
+    label: 'ffmpeg',
+    minBytes: 8 * 1024 * 1024,
+    onProgress
+  });
+}
+
+module.exports = { find, status, downloadYtDlp, downloadFfmpeg, dataBinDir, ytdlpUrl, ffmpegUrl };

@@ -416,6 +416,13 @@ class Queue extends EventEmitter {
     for (const t of this.tasks.values()) if (t.status === 'downloading' || t.status === 'probing') await this.pause(t.id);
   }
 
+  // 定时下载用：只恢复「用户主动暂停」和「排队中」的任务。
+  // 不动 error 状态的 —— 到点就重试失败任务会在断网时变成无限循环。
+  async resumeAll() {
+    for (const t of [...this.tasks.values()]) if (t.status === 'paused') await this.resume(t.id);
+    this._maybeStart();
+  }
+
   async remove(id) {
     const t = this.tasks.get(id);
     if (!t) return;

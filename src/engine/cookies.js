@@ -110,4 +110,30 @@ function existingFile() {
   try { return fs.statSync(cache.file).isFile() ? cache.file : null; } catch { return null; }
 }
 
-module.exports = { setPath, currentFile, cookieHeaderFor, withCookies, existingFile, parseNetscape };
+/**
+ * 设置页用的状态摘要。
+ * 只给「文件是否存在 / 多少条 / 过期几条 / 最近一次过期时间」——
+ * 用户最常踩的坑是「导出的 cookies.txt 放错路径」和「cookie 早就过期」，
+ * 这两种情况表现为「登录态没生效」，没有这行提示只能靠猜。
+ */
+function describe() {
+  const file = cache.file || '';
+  if (!file) return { path: '', exists: false, total: 0, valid: 0, expired: 0, nearestExpiry: 0 };
+  let exists = false;
+  try { exists = fs.statSync(file).isFile(); } catch { /* 未选择或已删除 */ }
+  if (!exists) return { path: file, exists: false, total: 0, valid: 0, expired: 0, nearestExpiry: 0 };
+  ensureFresh();
+  const now = Math.floor(Date.now() / 1000);
+  let valid = 0;
+  let expired = 0;
+  let nearestExpiry = 0;
+  for (const c of cache.cookies) {
+    if (c.expires > 0 && c.expires < now) { expired++; continue; }
+    valid++;
+    // 0 表示会话 cookie（浏览器关闭即失效），不参与「最近过期」计算
+    if (c.expires > 0 && (!nearestExpiry || c.expires < nearestExpiry)) nearestExpiry = c.expires;
+  }
+  return { path: file, exists: true, total: cache.cookies.length, valid, expired, nearestExpiry };
+}
+
+module.exports = { setPath, currentFile, cookieHeaderFor, withCookies, existingFile, describe, parseNetscape };

@@ -166,6 +166,9 @@ class HttpDownloader extends EventEmitter {
     this._speedWindow = []; // {t, bytes}
     this._persistTimer = null;
     this._stopped = true;
+    // 单段失败重试次数：由设置页配置（0 = 不重试，直接失败）。
+    // 在构造时取一次快照：任务运行期间改设置不应该让同一个下载器中途换策略。
+    this.maxRetries = Math.min(50, Math.max(0, Number(require('./config').load().maxRetries ?? 8)));
     this.logs = []; // 运行日志（环形，最多 100 条），用于界面展示与复制
   }
 
@@ -391,12 +394,12 @@ class HttpDownloader extends EventEmitter {
         } catch (e) {
           if (this._stopped || e.name === 'AbortError') break;
           attempts++;
-          if (attempts >= 8) {
-            await this._fail(`分段 ${seg.index + 1}: ${e.message}（已自动重试 ${attempts} 次）`);
+          if (attempts > this.maxRetries) {
+            await this._fail(`分段 ${seg.index + 1}: ${e.message}（已自动重试 ${this.maxRetries} 次）`);
             return;
           }
           const wait = Math.min(attempts * 1000, 8000);
-          this._log(`⚠ 分段 ${seg.index + 1} 出错（${e.message}），${wait / 1000}s 后第 ${attempts}/8 次重试`);
+          this._log(`⚠ 分段 ${seg.index + 1} 出错（${e.message}），${wait / 1000}s 后第 ${attempts}/${this.maxRetries} 次重试`);
           this.emit('progress', this.snapshot());
           await new Promise(r => setTimeout(r, wait));
           if (this._stopped) break;

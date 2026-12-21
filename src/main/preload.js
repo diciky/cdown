@@ -32,6 +32,9 @@ contextBridge.exposeInMainWorld('tdm', {
   openExternal: url => ipcRenderer.invoke('shell:openExternal', url),
   toolchainStatus: () => ipcRenderer.invoke('toolchain:status'),
   downloadYtdlp: () => ipcRenderer.invoke('toolchain:downloadYtdlp'),
+  downloadFfmpeg: () => ipcRenderer.invoke('toolchain:downloadFfmpeg'),
+  cookieStatus: () => ipcRenderer.invoke('cookies:status'),
   onUpdateAvailable: cb => ipcRenderer.on('update-available', (_e, info) => cb(info)),
-  onToolchainProgress: cb => ipcRenderer.on('toolchain-progress', (_e, p) => cb(p))
+  onToolchainProgress: cb => ipcRenderer.on('toolchain-progress', (_e, p) => cb(p)),
+  onScheduleFired: cb => ipcRenderer.on('schedule-fired', (_e, p) => cb(p))
 });

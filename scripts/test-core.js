@@ -7,7 +7,8 @@ const path = require('path');
 const SUITES = [
   ['引擎回归（HTTP Range / 无 Content-Length / HLS 失败处理）', 'mac-regression.js'],
   ['打开所在文件夹与文件命名', 'reveal-naming-test.js'],
-  ['0.5.0 新增能力（AES-128 / Cookie / 限速）', 'engine-050-test.js']
+  ['0.5.0 新增能力（AES-128 / Cookie / 限速）', 'engine-050-test.js'],
+  ['0.6.0 新增能力（定时下载 / 重试次数 / Cookie 状态 / 工具链源）', 'engine-060-test.js']
 ];
 
 let failed = 0;

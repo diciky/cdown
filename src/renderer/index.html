@@ -125,6 +125,8 @@
       <input id="cfg-concurrent" type="number" min="1" max="10" />
       <label>全局限速（KB/s，0 = 不限速；所有任务共享这一配额）</label>
       <input id="cfg-speed" type="number" min="0" max="1048576" placeholder="0" />
+      <label>失败重试次数（0-50，0 = 失败即停）</label>
+      <input id="cfg-retries" type="number" min="0" max="50" placeholder="8" />
       <label>代理（http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空跟随系统）</label>
       <input id="cfg-proxy" type="text" placeholder="留空 = 系统代理" />
       <label>Cookie 文件（Netscape cookies.txt：B站 1080P / 会员内容 / 登录后才下发地址的站点）</label>
@@ -133,11 +135,20 @@
         <button id="btn-choose-cookies" class="ghost">选择…</button>
         <button id="btn-clear-cookies" class="ghost">清除</button>
       </div>
+      <div id="cookie-status" class="dim" style="font-size:12px"></div>
       <label class="check-row"><input id="cfg-shutdown" type="checkbox" /> 全部任务完成后自动关机（过夜下载）</label>
+      <label>定时下载（到点自动开始 / 自动暂停，留空 = 不启用）</label>
+      <div class="row">
+        <span class="dim" style="font-size:12px">开始</span>
+        <input id="cfg-schedule-start" type="time" />
+        <span class="dim" style="font-size:12px">暂停</span>
+        <input id="cfg-schedule-stop" type="time" />
+      </div>
       <label>工具链状态</label>
       <div id="tc-status" class="dim" style="font-size:12px;line-height:1.7">检测中…</div>
       <div class="row">
         <button id="btn-dl-ytdlp" class="ghost">下载 yt-dlp（按需，约 30MB）</button>
+        <button id="btn-dl-ffmpeg" class="ghost">下载 ffmpeg（按需，约 80MB）</button>
         <span id="tc-progress" class="dim" style="font-size:12px"></span>
       </div>
       <label class="check-row"><input id="cfg-clipboard" type="checkbox" /> 自动识别剪贴板链接并询问添加</label>

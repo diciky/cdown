@@ -1,6 +1,6 @@
 {
   "name": "cdown",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "CDown - 极速多线程下载器 (Electron)",
   "main": "src/main/main.js",
   "author": "diciky <diciky.zl@gmail.com>",
@@ -11,6 +11,7 @@
     "cli": "node scripts/engine-cli.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win",
+    "dist:lite": "electron-builder --config build/electron-builder-lite.js --publish never",
     "dist:mac": "electron-builder --mac --publish never",
     "dist:mac:unsigned": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --publish never",
     "dist:linux": "electron-builder --linux",

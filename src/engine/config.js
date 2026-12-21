@@ -38,7 +38,11 @@ const DEFAULTS = {
   cookiesPath: '',       // Netscape 格式 cookies.txt（B站 1080P、会员内容、短剧登录态）
   shutdownWhenDone: false, // 队列全部完成后自动关机（守候式下载）
   autoCheckUpdate: true,   // 启动后静默检查新版本
-  historyLimit: 200        // 任务历史保留条数，超出后丢弃最旧的已结束任务
+  historyLimit: 200,       // 任务历史保留条数，超出后丢弃最旧的已结束任务
+  // ---------- 0.6.0 新增 ----------
+  maxRetries: 8,           // 单段失败后的自动重试次数（0 = 不重试）
+  scheduleStart: '',       // 定时开始 HH:MM（空 = 不启用）：到点自动恢复已暂停的任务
+  scheduleStop: ''         // 定时暂停 HH:MM（空 = 不启用）：到点暂停全部下载
 };
 
 let cache = null;

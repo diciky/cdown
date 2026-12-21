@@ -30,6 +30,7 @@ const downloader = require('../engine/downloader');
 const limiter = require('../engine/limiter');
 const cookies = require('../engine/cookies');
 const toolchain = require('../engine/toolchain');
+const schedule = require('../engine/schedule');
 const updater = require('./updater');
 const { UA } = require('../engine/downloader');
 const { resolveRevealTarget } = require('./reveal');
@@ -207,12 +208,46 @@ ipcMain.handle('shell:openExternal', async (_e, url) => {
 ipcMain.handle('toolchain:status', () => toolchain.status());
 ipcMain.handle('toolchain:downloadYtdlp', async () => {
   try {
-    const p = await toolchain.downloadYtDlp((got, total) => send('toolchain-progress', { got, total }));
+    const p = await toolchain.downloadYtDlp((got, total) => send('toolchain-progress', { name: 'yt-dlp', got, total }));
     return { ok: true, path: p };
   } catch (e) {
     return { ok: false, error: e.message };
   }
 });
+ipcMain.handle('toolchain:downloadFfmpeg', async () => {
+  try {
+    const p = await toolchain.downloadFfmpeg((got, total) => send('toolchain-progress', { name: 'ffmpeg', got, total }));
+    return { ok: true, path: p };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+// Cookie 状态摘要：文件是否还在、多少条可用、哪条最早过期。
+// 「导出的文件放错位置 / cookie 早就过期」是登录态失效最常见的两种原因。
+ipcMain.handle('cookies:status', () => cookies.describe());
+
+// ---------- 定时下载 ----------
+// 20 秒轮询：跨过整分（例如系统休眠后恢复）也能命中，同一分钟用 key 去重。
+// 只按本地时间比对「时:分」，不依赖系统 cron（Windows 没有），也不必保持应用最小化。
+let scheduleTimer = null;
+let scheduleLastKey = '';
+function startScheduler() {
+  clearInterval(scheduleTimer);
+  scheduleTimer = setInterval(async () => {
+    const cfg = config.load();
+    if (!cfg.scheduleStart && !cfg.scheduleStop) return;
+    const now = new Date();
+    const action = schedule.actionAt(now, { start: cfg.scheduleStart, stop: cfg.scheduleStop });
+    if (!action) return;
+    const key = `${now.toDateString()} ${now.getHours()}:${now.getMinutes()}`;
+    if (key === scheduleLastKey) return;
+    scheduleLastKey = key;
+    if (action === 'start') await queue.resumeAll();
+    else await queue.pauseAll();
+    push();
+    send('schedule-fired', { action });
+  }, 20000);
+}
 
 // ---------- 链接类型预检 ----------
 // 用户经常把「视频详情页 / 文章页」当下载地址粘进来，那种地址确实返回 200，
@@ -396,6 +431,7 @@ app.whenReady().then(async () => {
   createWindow();
   startClipboardMonitor();
   startApiServer();
+  startScheduler();
   // 启动 6 秒后静默检查更新：不与首屏加载抢带宽，失败也不打扰用户
   if (config.load().autoCheckUpdate !== false) {
     setTimeout(async () => {
@@ -417,4 +453,4 @@ app.on('window-all-closed', () => {
 });
 
 // 真正退出前统一暂停，保证断点元数据落盘；同时关掉抖音那个隐藏会话窗口
-app.on('before-quit', () => { queue.pauseAll(); douyin.dispose(); });
+app.on('before-quit', () => { clearInterval(scheduleTimer); queue.pauseAll(); douyin.dispose(); });

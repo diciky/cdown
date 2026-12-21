@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CDown 助手 - 极速下载",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "CDown 下载器浏览器助手：右键下载、页面媒体嗅探、一键发送到 CDown 满速下载",
   "permissions": [
     "contextMenus",

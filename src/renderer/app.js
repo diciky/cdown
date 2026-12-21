@@ -278,13 +278,17 @@ $('#btn-settings').addEventListener('click', async () => {
   $('#cfg-threads').value = cfg.maxThreads;
   $('#cfg-concurrent').value = cfg.maxConcurrent;
   $('#cfg-speed').value = cfg.speedLimitKBps || 0;
+  $('#cfg-retries').value = cfg.maxRetries ?? 8;
   $('#cfg-proxy').value = cfg.proxy || '';
   $('#cfg-cookies').value = cfg.cookiesPath || '';
   $('#cfg-shutdown').checked = !!cfg.shutdownWhenDone;
+  $('#cfg-schedule-start').value = cfg.scheduleStart || '';
+  $('#cfg-schedule-stop').value = cfg.scheduleStop || '';
   $('#cfg-clipboard').checked = cfg.clipboardMonitor !== false;
   $('#cfg-bt-seed').value = cfg.btSeedTime ?? 0;
   $('#cfg-bt-trackers').value = cfg.btTrackers || '';
   refreshToolchain();
+  refreshCookieStatus();
   modal.classList.remove('hidden');
 });
 $('#btn-settings-cancel').addEventListener('click', () => modal.classList.add('hidden'));
@@ -293,14 +297,18 @@ $('#btn-choose-dir').addEventListener('click', async () => {
   if (dir) $('#cfg-dir').value = dir;
 });
 $('#btn-settings-save').addEventListener('click', async () => {
+  const retriesRaw = $('#cfg-retries').value.trim();
   await window.tdm.setConfig({
     downloadDir: $('#cfg-dir').value,
     maxThreads: Math.min(64, Math.max(1, Number($('#cfg-threads').value) || 32)),
     maxConcurrent: Math.min(10, Math.max(1, Number($('#cfg-concurrent').value) || 3)),
     speedLimitKBps: Math.max(0, Number($('#cfg-speed').value) || 0),
+    maxRetries: retriesRaw === '' ? 8 : Math.min(50, Math.max(0, Number(retriesRaw) || 0)),
     proxy: $('#cfg-proxy').value.trim(),
     cookiesPath: $('#cfg-cookies').value.trim(),
     shutdownWhenDone: $('#cfg-shutdown').checked,
+    scheduleStart: $('#cfg-schedule-start').value || '',
+    scheduleStop: $('#cfg-schedule-stop').value || '',
     clipboardMonitor: $('#cfg-clipboard').checked,
     btSeedTime: Math.max(0, Number($('#cfg-bt-seed').value) || 0),
     btTrackers: $('#cfg-bt-trackers').value.trim()
@@ -316,6 +324,25 @@ $('#btn-choose-cookies').addEventListener('click', async () => {
 });
 $('#btn-clear-cookies').addEventListener('click', () => { $('#cfg-cookies').value = ''; });
 
+// Cookie 状态摘要：用户最常见的两个坑（文件被移走、cookie 已过期）都在这里体现
+async function refreshCookieStatus() {
+  const el = $('#cookie-status');
+  const fmtDate = ts => new Date(ts * 1000).toLocaleDateString('zh-CN');
+  try {
+    const s = await window.tdm.cookieStatus();
+    if (!s || !s.path) { el.textContent = '未选择 Cookie 文件（不需要登录态的站点可不填）'; return; }
+    if (!s.exists) { el.textContent = '⚠ 文件不存在，可能已被移动或删除'; return; }
+    if (!s.total) { el.textContent = '⚠ 文件存在但没解析到 Cookie（需要 Netscape 格式的 cookies.txt）'; return; }
+    const parts = [`已加载 ${s.total} 条`, `可用 ${s.valid} 条`];
+    if (s.expired) parts.push(`${s.expired} 条已过期`);
+    if (s.nearestExpiry) parts.push(`最近一条 ${fmtDate(s.nearestExpiry)} 过期`);
+    el.textContent = parts.join(' · ');
+  } catch {
+    el.textContent = '';
+  }
+}
+
+
 // ---------- 工具链 ----------
 async function refreshToolchain() {
   const el = $('#tc-status');
@@ -328,29 +355,39 @@ async function refreshToolchain() {
       line('aria2c（BT）', s.aria2)
     ].join('　｜　');
     $('#btn-dl-ytdlp').style.display = s.ytdlp.ok ? 'none' : '';
+    $('#btn-dl-ffmpeg').style.display = s.ffmpeg.ok ? 'none' : '';
   } catch {
     el.textContent = '工具链检测失败';
   }
 }
-$('#btn-dl-ytdlp').addEventListener('click', async () => {
-  const btn = $('#btn-dl-ytdlp');
+// 两个按需下载按钮走同一条流程：禁用 → 显示进度 → 成功刷新状态 / 失败 toast
+async function installTool(btnSel, fn, label) {
+  const btn = $(btnSel);
   const tip = $('#tc-progress');
   btn.disabled = true;
-  tip.textContent = '准备下载…';
-  const r = await window.tdm.downloadYtdlp();
+  tip.textContent = `准备下载 ${label}…`;
+  const r = await fn();
   btn.disabled = false;
   tip.textContent = '';
   if (r.ok) {
-    toast('yt-dlp 已就绪');
+    toast(`${label} 已就绪`);
     refreshToolchain();
   } else {
-    toast('下载失败：' + r.error, true);
+    toast(`下载失败：${r.error}`, true);
   }
-});
-window.tdm.onToolchainProgress?.(({ got, total }) => {
+}
+$('#btn-dl-ytdlp').addEventListener('click', () => installTool('#btn-dl-ytdlp', window.tdm.downloadYtdlp, 'yt-dlp'));
+$('#btn-dl-ffmpeg').addEventListener('click', () => installTool('#btn-dl-ffmpeg', window.tdm.downloadFfmpeg, 'ffmpeg'));
+window.tdm.onToolchainProgress?.(({ name, got, total }) => {
   const tip = $('#tc-progress');
   if (!tip) return;
-  tip.textContent = total > 0 ? `${fmtBytes(got)} / ${fmtBytes(total)}` : fmtBytes(got);
+  const size = total > 0 ? `${fmtBytes(got)} / ${fmtBytes(total)}` : fmtBytes(got);
+  tip.textContent = `${name || ''} ${size}`.trim();
+});
+
+// 定时下载触发后的提示（开始 / 暂停）
+window.tdm.onScheduleFired?.(({ action }) => {
+  toast(action === 'start' ? '定时下载：已自动开始' : '定时暂停：全部任务已暂停');
 });
 
 // ---------- 更新检查 ----------

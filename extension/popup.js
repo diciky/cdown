@@ -35,12 +35,44 @@ async function loadMedia() {
   });
 }
 
-async function checkStatus() {
+// 版本比较：只比前三段数字（Chrome 扩展版本不允许语义化后缀）
+function cmpVersion(a, b) {
+  const pa = String(a || '').split('.').map(Number);
+  const pb = String(b || '').split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+// 版本握手：扩展与内核版本不一致时提示。
+// 扩展调用的是内核的本地 API（/add、/status），两边版本差了就可能出现
+// 「扩展发过去的参数内核不认」这种静默失败，提前说一句比事后排查省事。
+function checkStatus() {
+  const extVersion = chrome.runtime.getManifest().version;
   chrome.runtime.sendMessage({ type: 'ping' }, r => {
     if (chrome.runtime.lastError) return;
     const el = $('#status');
-    if (r && r.online) { el.textContent = `CDown 在线 v${r.version || ''}`; el.classList.add('on'); }
-    else { el.textContent = 'CDown 未运行'; el.classList.remove('on'); }
+    const tip = $('#version-tip');
+    if (r && r.online) {
+      el.textContent = `CDown 在线 v${r.version || ''}`;
+      el.classList.add('on');
+      const diff = cmpVersion(r.version, extVersion);
+      if (diff !== 0) {
+        tip.textContent = diff < 0
+          ? `扩展 v${extVersion} 比内核 v${r.version} 新：请更新 CDown 桌面端（两者版本不一致时可能发送失败）`
+          : `内核 v${r.version} 比扩展 v${extVersion} 新：请从 Releases 更新浏览器扩展`;
+        tip.style.display = 'block';
+      } else {
+        tip.style.display = 'none';
+      }
+    } else {
+      el.textContent = 'CDown 未运行';
+      el.classList.remove('on');
+      tip.style.display = 'none';
+    }
   });
 }
 
