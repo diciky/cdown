@@ -52,6 +52,10 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # secrets 上下文不能出现在 step 的 if 里（工作流会被判定为非法），
+    # 先折算成 job 级 env，再由 if 读 env。
+    env:
+      HAS_MAC_CERT: ${{ secrets.MAC_CERT_P12 != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -86,7 +90,7 @@ jobs:
       # 注意：不能把 CSC_LINK 设成空字符串 —— electron-builder 会把空值当成路径，
       # 报 "not a file" 直接失败。所以用两个互斥的 step 区分「有证书 / 无证书」。
       - name: 构建安装包（签名）
-        if: ${{ runner.os == 'macOS' && secrets.MAC_CERT_P12 != '' }}
+        if: runner.os == 'macOS' && env.HAS_MAC_CERT == 'true'
         shell: bash
         env:
           CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
@@ -94,7 +98,7 @@ jobs:
         run: bash scripts/ci-build.sh
 
       - name: 构建安装包（未签名）
-        if: ${{ runner.os != 'macOS' || secrets.MAC_CERT_P12 == '' }}
+        if: runner.os != 'macOS' || env.HAS_MAC_CERT != 'true'
         shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
